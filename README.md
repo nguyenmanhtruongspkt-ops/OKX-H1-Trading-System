@@ -1,18 +1,20 @@
-# OKX H1 Multi-Strategy Signal System V1 prototype
+# OKX H1 Multi-Strategy Scanner V1.1
 
-**Research / paper signals only. No order execution.** Three independent strategy streams: S1 PA+volume (pullback, breakout), S2 sweep/CHoCH/retest, S3 value rejection/acceptance.
+**Manual GitHub Actions workflow. Paper research only. No Telegram messages or orders.**
 
-## Run
-1. Create a GitHub repository, upload this folder's contents.
-2. Actions > OKX H1 manual scan > Run workflow; leave `send_telegram=false`.
-3. Download `signals-<run_id>` artifact and review `signals.json`, `errors.json`.
-4. Local: `pip install -r requirements.txt && pytest -q && python main.py`.
+## Install
+Upload the contents of this ZIP to the **root** of your existing GitHub repository, replacing `main.py`, `okx.py`, `strategies.py`, `.github/workflows/scan.yml` and adding the remaining files. In GitHub Actions > OKX H1 manual scan > Run workflow, download `scan-report-<run_id>`.
 
-## Important limitations / next development gates
-- **Telegram intentionally fail-closed**. Never enable until persistent cross-run dedup (e.g. external DB or GitHub issue-based idempotency), retry semantics, and signal lifecycle are tested. Secrets `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` must never be committed.
-- Strategy rules are **unvalidated research hypotheses**, not backtested or profitable. S2 CHoCH and order block are explicit proxies. S3 profile is approximate and 5m data may not cover previous UTC day; if so S3 returns no signal. Expand paginated historical data before using S3.
-- H1 history limited to one API page; EMA200 warm-up is approximate. Backtest must use more history, walk-forward, funding, fees, slippage, and conservative same-bar execution.
-- Signals assume reference entry at last closed candle, not executable fill. Add tick size and contract sizing from instruments before live use.
-- H1 timestamps represent candle OPEN, not close. UTC previous day profile must not leak future bars.
-- No guarantee of 5 symbols being listed; unavailable swaps are skipped and logged.
-- Workflow is manual only, not a scheduler. No actual Telegram message is sent in this version.
+## Outputs
+- `scan_report.json`: per symbol, H1 data count, last closed bar, EMA50/200, ATR, relative volume baseline, and independent S1/S2/S3 status/reasons. S3 includes yesterday UTC profile when available.
+- `scan_summary.csv`: quick overview.
+- `signals.json`: valid recent signals, if any.
+- `errors.json`: technical errors, if any. Empty signals are **not** proof of strategy correctness.
+
+## Caveats
+- OKX `history-candles` is paginated in blocks of 100, oldest-cursor `after`; UTC yesterday profile requires 288 continuous completed 5m candles. 5m volume is assigned to typical-price bins: approximation, not exchange volume-at-price.
+- S2 CHoCH/order-block definitions are quantitative proxies and not independently validated. S1 thresholds are research assumptions. No historical backtest or live exchange test has been performed here.
+- Signal `entry` is a reference close, not guaranteed executable. Contract lot/tick validation, slippage, fees, funding, trade outcome simulation and persistent dedup remain future gates.
+- `OKB-USDT-SWAP` is attempted but may not be available. All timestamps UTC.
+- If instrument lookup fails, `errors.json` reports the failure, and all symbols are marked unavailable.
+- Do not turn on Telegram until persistent idempotency and safe retry are implemented.

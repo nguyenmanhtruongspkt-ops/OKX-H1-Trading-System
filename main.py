@@ -1,38 +1,58 @@
-import json,os,time
+import json,time
 from pathlib import Path
-import requests
+import pandas as pd
 from okx import instruments,candles
-from strategies import s1,s2,s3
-
-def send(msg):
-    token=os.getenv("TELEGRAM_BOT_TOKEN");chat=os.getenv("TELEGRAM_CHAT_ID")
-    if not token or not chat:raise RuntimeError("Telegram secrets missing")
-    r=requests.post(f"https://api.telegram.org/bot{token}/sendMessage",json={"chat_id":chat,"text":msg},timeout=20)
-    r.raise_for_status()
-    if not r.json().get("ok"):raise RuntimeError("Telegram API error")
+from strategies import s1,s2,s3,indicators
 
 def main():
-    cfg=json.loads(Path("config.json").read_text()); out=Path("output");out.mkdir(exist_ok=True)
-    live=instruments();signals=[];errors=[]
-    for sym in cfg["symbols"]:
+    cfg=json.loads(Path('config.json').read_text());out=Path('output');out.mkdir(exist_ok=True)
+    signals=[];errors=[];report=[]
+    try:live=instruments()
+    except Exception as e:
+        live=set();errors.append('Instrument discovery failed: '+str(e))
+    for sym in cfg['symbols']:
+        row={'symbol':sym,'strategies':{},'status':'UNKNOWN'}
         if sym not in live:
-            errors.append(f"{sym}: unavailable USDT-settled live swap");continue
+            row['status']='UNAVAILABLE';row['reason']='Not a live USDT-settled swap or instrument lookup failed'
+            report.append(row);continue
         try:
-            h=candles(sym)
-            if len(h)<220:raise ValueError("insufficient H1 history")
-            m=candles(sym,"5m",300)
-            found=s1(h)+s2(h)+s3(h,m)
-            for x in found:
-                x["symbol"]=sym;x["timeframe"]="1H"
-                x["id"]=f'{sym}:{x["strategy"]}:{x["setup"]}:{x["direction"]}:{x["candle_ts"]}'
-                age=(time.time()*1000-(x["candle_ts"]+3600000))/60000
-                if 0<=age<=cfg["max_signal_age_minutes"]:signals.append(x)
-        except Exception as e:errors.append(f"{sym}: {e}")
-    # Artifacts are not a persistent dedup store across workflow runs.
-    (out/"signals.json").write_text(json.dumps(signals,indent=2))
-    (out/"errors.json").write_text(json.dumps(errors,indent=2))
-    print(json.dumps({"signals":len(signals),"errors":errors},indent=2))
-    if os.getenv("SEND_TELEGRAM","false").lower()=="true":
-        # Fail closed: no cross-run persistent deduplication in V1.
-        raise RuntimeError("Telegram disabled until persistent deduplication is implemented")
-if __name__=="__main__":main()
+            h=candles(sym,'1H',260)
+            if len(h)<220:raise ValueError('insufficient H1 history')
+            latest=h.iloc[-1];row['status']='SCANNED';row['h1_bars']=len(h)
+            row['last_candle_open_utc']=pd.to_datetime(int(latest.ts),unit='ms',utc=True).isoformat()
+            row['last_candle_close_utc']=pd.to_datetime(int(latest.ts)+3600000,unit='ms',utc=True).isoformat()
+            ind=indicators(h).iloc[-1]
+            row['indicators']={k:round(float(ind[k]),8) for k in ['close','ema50','ema200','atr','volavg','volume']}
+            # 5m history must cover entire previous UTC day, even at end of current day.
+            current_day=pd.to_datetime(int(latest.ts),unit='ms',utc=True).floor('D')
+            bars_since_day=int((int(latest.ts)-int(current_day.timestamp()*1000))/300000)
+            m=candles(sym,'5m',max(650,bars_since_day+288+20))
+            row['m5_bars']=len(m)
+            results=[]
+            a,n=s1(h);results.append(('S1',a,n,None))
+            a,n=s2(h);results.append(('S2',a,n,None))
+            a,n,profile=s3(h,m);results.append(('S3',a,n,profile))
+            for name,found,notes,prof in results:
+                row['strategies'][name]={'status':'SIGNAL' if found else 'NO_SETUP','signals':len(found),'reasons':notes,'profile':prof}
+                for z in found:
+                    z['symbol']=sym;z['timeframe']='1H'
+                    z['id']=f"{sym}:{z['strategy']}:{z['setup']}:{z['direction']}:{z['candle_ts']}"
+                    age=(time.time()*1000-(z['candle_ts']+3600000))/60000
+                    if 0<=age<=cfg['max_signal_age_minutes']:signals.append(z)
+                    else:row['strategies'][name]['reasons'].append('signal stale, not exported')
+        except Exception as e:
+            row['status']='ERROR';row['reason']=str(e);errors.append(sym+': '+str(e))
+        report.append(row)
+    for name,obj in [('signals.json',signals),('errors.json',errors),('scan_report.json',report)]:
+        (out/name).write_text(json.dumps(obj,indent=2,ensure_ascii=False))
+    lines=['symbol,strategy,status,signals,reason']
+    import csv
+    with (out/'scan_summary.csv').open('w',newline='') as f:
+        w=csv.writer(f);w.writerow(['symbol','strategy','status','signals','reason'])
+        for row in report:
+            for name in ['S1','S2','S3']:
+                s=row['strategies'].get(name,{})
+                w.writerow([row['symbol'],name,s.get('status',row['status']),s.get('signals',0),'; '.join(s.get('reasons',[row.get('reason','')]))])
+    print(json.dumps({'scanned':sum(x['status']=='SCANNED' for x in report),'signals':len(signals),'errors':errors},indent=2))
+    # V1.1 intentionally produces reports only; Telegram and trade execution are disabled.
+if __name__=='__main__':main()
