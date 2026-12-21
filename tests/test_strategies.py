@@ -1,11 +1,18 @@
 import pandas as pd
-from strategies import make,pivots,volume_profile
+from strategies import signal,pivots,volume_profile
 
-def test_invalid_sl():assert make('S1','X','LONG',100,101,104,1) is None
-def test_rr():assert make('S1','X','LONG',100,99,101,1) is None
-def test_pivots_confirmed():
-    d=pd.DataFrame({'high':[1,2,3,5,3,2,1],'low':[0,-1,-2,-3,-2,-1,0]})
-    assert pivots(d)==([3],[3])
-def test_incomplete_profile():
-    d=pd.DataFrame({'ts':[0],'open':[1.],'high':[2.],'low':[1.],'close':[1.5],'volume':[5.]})
-    assert volume_profile(d,pd.Timestamp('1970-01-01',tz='UTC')) is None
+def test_invalid_sl():
+    df=pd.DataFrame({"ts":[100]})
+    assert signal("S1","X","LONG",100,101,104,df) is None
+
+def test_rr():
+    df=pd.DataFrame({"ts":[100]})
+    assert signal("S1","X","LONG",100,99,101,df) is None
+
+def test_pivot_requires_right_bars():
+    d=pd.DataFrame({"high":[1,2,3,5,3,2,1],"low":[0,-1,-2,-3,-2,-1,0]})
+    hi,lo=pivots(d)
+    assert hi==[3] and lo==[3]
+
+def test_empty_profile():
+    assert volume_profile(pd.DataFrame()) is None
