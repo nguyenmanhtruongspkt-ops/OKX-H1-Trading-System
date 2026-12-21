@@ -1,8 +1,9 @@
-import json,time
+import json,time,os
 from pathlib import Path
 import pandas as pd
 from okx import instruments,candles
 from strategies import s1,s2,s3,indicators
+from notifications import dispatch
 
 def main():
     cfg=json.loads(Path('config.json').read_text());out=Path('output');out.mkdir(exist_ok=True)
@@ -54,5 +55,6 @@ def main():
                 s=row['strategies'].get(name,{})
                 w.writerow([row['symbol'],name,s.get('status',row['status']),s.get('signals',0),'; '.join(s.get('reasons',[row.get('reason','')]))])
     print(json.dumps({'scanned':sum(x['status']=='SCANNED' for x in report),'signals':len(signals),'errors':errors},indent=2))
-    # V1.1 intentionally produces reports only; Telegram and trade execution are disabled.
+    if os.getenv('SEND_TELEGRAM','false').lower()=='true':
+        dispatch(signals,out)
 if __name__=='__main__':main()

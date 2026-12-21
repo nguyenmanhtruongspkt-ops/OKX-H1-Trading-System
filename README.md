@@ -1,20 +1,25 @@
-# OKX H1 Multi-Strategy Scanner V1.1
+# OKX H1 V1.2 | Independent Telegram paper signals
 
-**Manual GitHub Actions workflow. Paper research only. No Telegram messages or orders.**
+Three independent streams: S1 PA+volume, S2 SMC, S3 AMT. GitHub Actions is **manual**, no trading orders.
 
-## Install
-Upload the contents of this ZIP to the **root** of your existing GitHub repository, replacing `main.py`, `okx.py`, `strategies.py`, `.github/workflows/scan.yml` and adding the remaining files. In GitHub Actions > OKX H1 manual scan > Run workflow, download `scan-report-<run_id>`.
+## Upgrade from V1.1
+Upload ZIP contents to the root of the existing repository (including hidden `.github/workflows/scan.yml`). **Delete old `tests/test_strategies.py`**, which imports the obsolete `signal()` function. Retain only the V1.2 test files.
 
-## Outputs
-- `scan_report.json`: per symbol, H1 data count, last closed bar, EMA50/200, ATR, relative volume baseline, and independent S1/S2/S3 status/reasons. S3 includes yesterday UTC profile when available.
-- `scan_summary.csv`: quick overview.
-- `signals.json`: valid recent signals, if any.
-- `errors.json`: technical errors, if any. Empty signals are **not** proof of strategy correctness.
+## First run (safe)
+Actions > OKX H1 manual scan > Run workflow > `send_telegram=false`. Inspect artifact `scan_report.json`, `scan_summary.csv`, `signals.json`, `errors.json`. This mode needs no secrets.
 
-## Caveats
-- OKX `history-candles` is paginated in blocks of 100, oldest-cursor `after`; UTC yesterday profile requires 288 continuous completed 5m candles. 5m volume is assigned to typical-price bins: approximation, not exchange volume-at-price.
-- S2 CHoCH/order-block definitions are quantitative proxies and not independently validated. S1 thresholds are research assumptions. No historical backtest or live exchange test has been performed here.
-- Signal `entry` is a reference close, not guaranteed executable. Contract lot/tick validation, slippage, fees, funding, trade outcome simulation and persistent dedup remain future gates.
-- `OKB-USDT-SWAP` is attempted but may not be available. All timestamps UTC.
-- If instrument lookup fails, `errors.json` reports the failure, and all symbols are marked unavailable.
-- Do not turn on Telegram until persistent idempotency and safe retry are implemented.
+## Enable Telegram
+1. In Telegram, create bot using BotFather, add bot to destination chat and find chat ID securely. Never share bot token in chat or commit it.
+2. GitHub repository > Settings > Secrets and variables > Actions > New repository secret: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+3. Ensure repository Issues is enabled. Workflow permissions include `issues: write`. In organization-managed repositories, policy may prevent writing Issues.
+4. Run workflow with `send_telegram=true`. Only valid, recent signals are sent; no signal means no message.
+
+## Delivery and duplicate protection
+For each signal, the bot reserves a unique GitHub Issue **before** sending Telegram. All open/closed issues are checked; the workflow uses a concurrency lock. Repeated runs skip reserved IDs. If Telegram times out, delivery is uncertain: reservation is retained and no automatic retry occurs. Check Telegram and the issue manually. This favors no duplicates over guaranteed delivery. A bot may successfully send but fail to record success; inspect `delivery_report.json` and GitHub Issues.
+
+## Research limitations
+- No backtest or verified profitability. `entry` is reference candle close, not guaranteed executable.
+- Volume Profile uses a 5m OHLCV approximation, not exchange-level traded volume at price.
+- S2 market-structure/OB implementation is a quantitative proxy. S2 diagnostics remain coarse and require a further refinement.
+- Current signal filter is 90 minutes from H1 candle close. Signal history in Issues grows over time and this prototype caps issue pagination at 2,000; beyond that it fails closed.
+- No fee/funding/slippage model, no exchange tick/lot rounding, no automatic trade execution. Keep in paper mode.
