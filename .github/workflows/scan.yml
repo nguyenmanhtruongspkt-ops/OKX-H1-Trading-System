@@ -2,11 +2,15 @@ name: OKX H1 manual scan
 on:
   workflow_dispatch:
     inputs:
-      send_telegram:
-        description: "Enable Telegram paper signals (requires repository secrets)"
+      mode:
+        description: "Choose Telegram connectivity test or market scan"
         required: true
-        type: boolean
-        default: false
+        type: choice
+        options:
+          - TEST_TELEGRAM
+          - SCAN_ONLY
+          - SCAN_AND_SEND
+        default: TEST_TELEGRAM
 permissions:
   contents: read
   issues: write
@@ -24,9 +28,16 @@ jobs:
           python-version: '3.11'
       - run: pip install -r requirements.txt
       - run: python -m pytest -q
-      - name: Scan and optional Telegram
+      - name: Test Telegram only
+        if: ${{ inputs.mode == 'TEST_TELEGRAM' }}
         env:
-          SEND_TELEGRAM: ${{ inputs.send_telegram }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python test_telegram.py
+      - name: Scan and optional Telegram
+        if: ${{ inputs.mode != 'TEST_TELEGRAM' }}
+        env:
+          SEND_TELEGRAM: ${{ inputs.mode == 'SCAN_AND_SEND' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -34,5 +45,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: scan-report-${{ github.run_id }}
+          name: diagnostic-${{ github.run_id }}
           path: output/
