@@ -1,14 +1,14 @@
-name: OKX H1 backtest V1.3.1
+name: OKX H1 backtest V1.3.2
 on:
   workflow_dispatch:
     inputs:
       h1_days:
-        description: 'H1 history days (default 90)'
+        description: 'H1 history days'
         required: true
         default: '90'
         type: string
       m5_days:
-        description: '5m history days for S3 (default 14)'
+        description: 'M5 history days, aligned evaluation window'
         required: true
         default: '14'
         type: string
@@ -25,24 +25,24 @@ jobs:
           python-version: '3.11'
       - run: pip install -r requirements.txt
       - run: python -m pytest -q
-      - name: Download genuine OKX historical candles
+      - name: Download real OKX candles
         run: python download_history.py --h1-days "${{ inputs.h1_days }}" --m5-days "${{ inputs.m5_days }}"
-      - name: Run offline backtests
+      - name: Backtest aligned windows
         run: |
           mkdir -p output/backtest
           found=0
           for h in data/*_H1.csv; do
             [ -f "$h" ] || continue
-            found=1
             base="${h%_H1.csv}"
             symbol="$(basename "$base")"
             if [ -f "${base}_5m.csv" ]; then
               python backtest.py --h1 "$h" --m5 "${base}_5m.csv" --output "output/backtest/$symbol"
+              found=1
             else
-              python backtest.py --h1 "$h" --output "output/backtest/$symbol"
+              echo "Skipping $symbol: missing M5 for aligned comparison"
             fi
           done
-          if [ "$found" -eq 0 ]; then echo "No valid H1 data"; exit 1; fi
+          if [ "$found" -eq 0 ]; then echo "No complete H1+M5 datasets"; exit 1; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
