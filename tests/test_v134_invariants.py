@@ -77,10 +77,29 @@ def test_same_bar_stop_and_target_is_stop_first():
 
 
 def test_stop_gap_fills_at_worse_open():
-    h=candles(12)
-    h.loc[2,['open','high','low','close']]=[90,92,89,91]
-    t=simulate(h,[sig(1,95,105)],fee_bps=0,slip_bps=0)
-    assert len(t)==1 and t[0]['reason']=='SL_GAP' and t[0]['exit']==90
+    h = candles(12)
+
+    # Entry at the next candle open
+    h.loc[2, ['open', 'high', 'low', 'close']] = [
+        100, 102, 99, 101
+    ]
+
+    # Price gaps below SL after the position is open
+    h.loc[3, ['open', 'high', 'low', 'close']] = [
+        90, 92, 89, 91
+    ]
+
+    t = simulate(
+        h,
+        [sig(1, 95, 105)],
+        fee_bps=0,
+        slip_bps=0
+    )
+
+    assert len(t) == 1
+    assert t[0]['reason'] == 'SL_GAP'
+    assert t[0]['exit'] == 90
+
 
 
 def test_fees_reduce_net_result():
