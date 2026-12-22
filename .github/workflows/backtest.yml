@@ -45,8 +45,20 @@ jobs:
         run: python instrument_snapshot.py
 
       - name: Run backtest
-        run: python backtest.py --output output/backtest
+        run: |
+          mkdir -p output/backtest
 
+          for file in data/*_H1.csv; do
+            [ -f "$file" ] || continue
+
+            symbol=$(basename "$file" _H1.csv)
+
+            python backtest.py \
+              --h1 "$file" \
+              --m5 "data/${symbol}_5m.csv" \
+              --output "output/backtest/${symbol}"
+          done
+       
       - name: Run V1.3.3 diagnostics
         run: python diagnostics_v133.py
 
