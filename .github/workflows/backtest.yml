@@ -1,4 +1,4 @@
-name: OKX H1 backtest V1.3.4
+name: OKX H1 backtest V1.3.5
 
 on:
   workflow_dispatch:
@@ -8,7 +8,6 @@ on:
         required: true
         default: '90'
         type: string
-
       m5_days:
         description: 'M5 history days'
         required: true
@@ -21,13 +20,15 @@ permissions:
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -39,83 +40,98 @@ jobs:
 
       - name: Run unit tests
         run: python -m pytest -q
-          
-      - name: Run tests
-        run: python -m pytest -q
+
+      - name: Validate inputs
+        env:
+          H1_DAYS: ${{ inputs.h1_days }}
+          M5_DAYS: ${{ inputs.m5_days }}
+        run: |
+          [[ "$H1_DAYS" =~ ^[0-9]+$ && "$M5_DAYS" =~ ^[0-9]+$ ]] || { echo '::error::Days must be integers'; exit 1; }
+          (( H1_DAYS >= 1 && H1_DAYS <= 365 && M5_DAYS >= 1 && M5_DAYS <= 180 )) || { echo '::error::Days outside supported research range'; exit 1; }
 
       - name: Download real OKX candles
-        run: python download_history.py --h1-days '${{ inputs.h1_days }}' --m5-days '${{ inputs.m5_days }}'
+        env:
+          H1_DAYS: ${{ inputs.h1_days }}
+          M5_DAYS: ${{ inputs.m5_days }}
+        run: python download_history.py --h1-days "$H1_DAYS" --m5-days "$M5_DAYS"
 
       - name: Instrument snapshot
         run: python instrument_snapshot.py
 
-      - name: Run backtest
+      - name: Validate candles
         run: |
-          mkdir -p output/backtest
-
-          for file in data/*_H1.csv; do
-            [ -f "$file" ] || continue
-
-            symbol=$(basename "$file" _H1.csv)
-
-            python backtest.py \
-              --h1 "$file" \
-              --m5 "data/${symbol}_5m.csv" \
-              --output "output/backtest/${symbol}"
+          shopt -s nullglob
+          files=(data/*_H1.csv)
+          (( ${#files[@]} > 0 )) || { echo '::error::No H1 files'; exit 1; }
+          for h1 in "${files[@]}"; do
+            symbol="$(basename "$h1" _H1.csv)"
+            [[ -s "data/${symbol}_5m.csv" ]] || { echo "::error::Missing M5 for $symbol"; exit 1; }
           done
-       
+
+      - name: Run V1.3.4 backtests
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for h1 in data/*_H1.csv; do
+            symbol="$(basename "$h1" _H1.csv)"
+            echo "Backtesting $symbol"
+            python backtest.py --h1 "$h1" --m5 "data/${symbol}_5m.csv" --output "output/backtest/$symbol"
+          done
+
       - name: Run V1.3.3 diagnostics
         run: python diagnostics_v133.py
 
-      - name: Audit V1.3.4 artifacts
+      - name: Locate and normalize diagnostics
         run: |
-          python audit_v134.py \
-            --input output/backtest \
-            --output output/audit_v134.json
-          
-      - name: Run V1.3.5 Futures Simulation
-        shell: bash
+          python - <<'PY'
+          import json, pathlib, sys
+          matches=[]
+          for p in pathlib.Path('.').rglob('*.json'):
+              if '.git' in p.parts or '.venv' in p.parts or 'node_modules' in p.parts:
+                  continue
+              try:
+                  data=json.loads(p.read_text(encoding='utf-8'))
+              except (OSError, ValueError, UnicodeError):
+                  continue
+              if isinstance(data,dict) and any(isinstance(v,dict) and isinstance(v.get('contract_feasibility'),dict) and isinstance(v['contract_feasibility'].get('fields'),dict) for v in data.values()):
+                  matches.append(p)
+          if not matches:
+              print('::error::No diagnostics JSON with contract_feasibility.fields found')
+              sys.exit(1)
+          matches.sort(key=lambda p: (p.name not in ('diagnostics.json','diagnostics_v133.json'), len(p.parts),str(p)))
+          chosen=matches[0]
+          out=pathlib.Path('output/diagnostics_v135_input.json')
+          out.parent.mkdir(parents=True,exist_ok=True)
+          out.write_text(chosen.read_text(encoding='utf-8'),encoding='utf-8')
+          print('Diagnostics source:',chosen)
+          PY
+
+      - name: Audit V1.3.4 artifacts
+        run: python audit_v134.py --input output/backtest --output output/audit_v134.json
+
+      - name: Run V1.3.5 Futures feasibility
         run: |
           set -euo pipefail
-
-          mkdir -p output/v135
-
-          DIAGNOSTICS="output/diagnostics.json"
-
-          if [ ! -f "$DIAGNOSTICS" ]; then
-            echo "::error::Missing diagnostics.json"
-            exit 1
-          fi
-
           shopt -s nullglob
-
           files=(output/backtest/*/trades.csv)
-
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "::error::No trade files found"
-            exit 1
-          fi
-
-          for file in "${files[@]}"; do
-            symbol=$(basename "$(dirname "$file")")
-
-            echo "Processing $symbol"
-
+          (( ${#files[@]} > 0 )) || { echo '::error::No trades.csv files'; exit 1; }
+          mkdir -p output/v135
+          for trades in "${files[@]}"; do
+            symbol="$(basename "$(dirname "$trades")")"
+            echo "Futures feasibility: $symbol"
             python futures_v135.py \
-              --trades "$file" \
-              --diagnostics "$DIAGNOSTICS" \
+              --trades "$trades" \
+              --diagnostics output/diagnostics_v135_input.json \
               --symbol "$symbol" \
-              --capital 350 \
-              --risk 0.005 \
-              --leverage 3 \
+              --capital 350 --risk 0.005 --leverage 3 \
               --output "output/v135/${symbol}.csv"
           done
-          
-      - name: Upload reports
+
+      - name: Upload all reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: okx-backtest-v134-${{ github.run_number }}
+          name: okx-backtest-v135-${{ github.run_number }}
           path: |
             output/
             data/*report*.json
