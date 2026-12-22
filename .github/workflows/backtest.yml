@@ -63,10 +63,10 @@ jobs:
         run: python diagnostics_v133.py
 
       - name: Audit V1.3.4 artifacts
-        if: always()
         run: |
-          mkdir -p output
-          python audit_v134.py --input output --output output/audit_v134.json
+          python audit_v134.py \
+            --input output/backtest \
+            --output output/audit_v134.json
 
       - name: Upload reports
         if: always()
