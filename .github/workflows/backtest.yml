@@ -72,7 +72,45 @@ jobs:
           python audit_v134.py \
             --input output/backtest \
             --output output/audit_v134.json
+          
+      - name: Run V1.3.5 Futures Simulation
+        shell: bash
+        run: |
+          set -euo pipefail
 
+          mkdir -p output/v135
+
+          DIAGNOSTICS="output/diagnostics.json"
+
+          if [ ! -f "$DIAGNOSTICS" ]; then
+            echo "::error::Missing diagnostics.json"
+            exit 1
+          fi
+
+          shopt -s nullglob
+
+          files=(output/backtest/*/trades.csv)
+
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No trade files found"
+            exit 1
+          fi
+
+          for file in "${files[@]}"; do
+            symbol=$(basename "$(dirname "$file")")
+
+            echo "Processing $symbol"
+
+            python futures_v135.py \
+              --trades "$file" \
+              --diagnostics "$DIAGNOSTICS" \
+              --symbol "$symbol" \
+              --capital 350 \
+              --risk 0.005 \
+              --leverage 3 \
+              --output "output/v135/${symbol}.csv"
+          done
+          
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@v4
