@@ -1,12 +1,23 @@
-name: OKX H1 backtest V1.3
+name: OKX H1 backtest V1.3.1
 on:
   workflow_dispatch:
+    inputs:
+      h1_days:
+        description: 'H1 history days (default 90)'
+        required: true
+        default: '90'
+        type: string
+      m5_days:
+        description: '5m history days for S3 (default 14)'
+        required: true
+        default: '14'
+        type: string
 permissions:
   contents: read
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -14,7 +25,9 @@ jobs:
           python-version: '3.11'
       - run: pip install -r requirements.txt
       - run: python -m pytest -q
-      - name: Run offline backtest
+      - name: Download genuine OKX historical candles
+        run: python download_history.py --h1-days "${{ inputs.h1_days }}" --m5-days "${{ inputs.m5_days }}"
+      - name: Run offline backtests
         run: |
           mkdir -p output/backtest
           found=0
@@ -29,12 +42,11 @@ jobs:
               python backtest.py --h1 "$h" --output "output/backtest/$symbol"
             fi
           done
-          if [ "$found" -eq 0 ]; then
-            echo "No data/*_H1.csv files found. Upload real OHLCV data first."
-            exit 1
-          fi
+          if [ "$found" -eq 0 ]; then echo "No valid H1 data"; exit 1; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: backtest-${{ github.run_id }}
-          path: output/backtest/
+          name: okx-backtest-${{ github.run_id }}
+          path: |
+            data/download_report.json
+            output/backtest/
