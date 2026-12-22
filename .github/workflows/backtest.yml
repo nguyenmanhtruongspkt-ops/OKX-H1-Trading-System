@@ -1,4 +1,5 @@
-name: OKX H1 backtest V1.3.3
+name: OKX H1 backtest V1.3.4
+
 on:
   workflow_dispatch:
     inputs:
@@ -7,52 +8,60 @@ on:
         required: true
         default: '90'
         type: string
+
       m5_days:
-        description: 'M5 history days for aligned evaluation'
+        description: 'M5 history days'
         required: true
         default: '60'
         type: string
+
 permissions:
   contents: read
+
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -r requirements.txt
-      - run: python -m pytest -q
-      - name: Download genuine OKX historical candles
-        run: python download_history.py --h1-days "${{ inputs.h1_days }}" --m5-days "${{ inputs.m5_days }}" --max-pages 800
-      - name: Fetch public instrument metadata
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Download real OKX candles
+        run: python download_history.py --h1-days '${{ inputs.h1_days }}' --m5-days '${{ inputs.m5_days }}'
+
+      - name: Instrument snapshot
         run: python instrument_snapshot.py
-      - name: Backtest aligned H1 windows
-        run: |
-          mkdir -p output/backtest
-          found=0
-          for h in data/*_H1.csv; do
-            [ -f "$h" ] || continue
-            base="${h%_H1.csv}"
-            symbol="$(basename "$base")"
-            if [ -f "${base}_5m.csv" ]; then
-              python backtest.py --h1 "$h" --m5 "${base}_5m.csv" --output "output/backtest/$symbol"
-              found=1
-            else
-              echo "Skipping $symbol: no M5 aligned history"
-            fi
-          done
-          if [ "$found" -eq 0 ]; then echo 'No complete H1 and M5 data'; exit 1; fi
-      - name: Strategy and contract diagnostics
+
+      - name: Run backtest
+        run: python backtest.py --output output/backtest
+
+      - name: Run V1.3.3 diagnostics
         run: python diagnostics_v133.py
-      - uses: actions/upload-artifact@v4
+
+      - name: Audit V1.3.4 artifacts
         if: always()
+        run: |
+          mkdir -p output
+          python audit_v134.py --input output --output output/audit_v134.json
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: okx-backtest-${{ github.run_id }}
+          name: okx-backtest-v134-${{ github.run_number }}
           path: |
-            data/download_report.json
-            data/instrument_metadata.json
-            output/backtest/
-            output/diagnostics/
+            output/
+            data/*report*.json
+          if-no-files-found: warn
