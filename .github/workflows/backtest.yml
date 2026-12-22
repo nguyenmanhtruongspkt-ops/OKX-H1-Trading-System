@@ -1,4 +1,4 @@
-name: OKX H1 backtest V1.3.2
+name: OKX H1 backtest V1.3.3
 on:
   workflow_dispatch:
     inputs:
@@ -8,16 +8,16 @@ on:
         default: '90'
         type: string
       m5_days:
-        description: 'M5 history days, aligned evaluation window'
+        description: 'M5 history days for aligned evaluation'
         required: true
-        default: '14'
+        default: '60'
         type: string
 permissions:
   contents: read
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,9 +25,11 @@ jobs:
           python-version: '3.11'
       - run: pip install -r requirements.txt
       - run: python -m pytest -q
-      - name: Download real OKX candles
-        run: python download_history.py --h1-days "${{ inputs.h1_days }}" --m5-days "${{ inputs.m5_days }}"
-      - name: Backtest aligned windows
+      - name: Download genuine OKX historical candles
+        run: python download_history.py --h1-days "${{ inputs.h1_days }}" --m5-days "${{ inputs.m5_days }}" --max-pages 800
+      - name: Fetch public instrument metadata
+        run: python instrument_snapshot.py
+      - name: Backtest aligned H1 windows
         run: |
           mkdir -p output/backtest
           found=0
@@ -39,14 +41,18 @@ jobs:
               python backtest.py --h1 "$h" --m5 "${base}_5m.csv" --output "output/backtest/$symbol"
               found=1
             else
-              echo "Skipping $symbol: missing M5 for aligned comparison"
+              echo "Skipping $symbol: no M5 aligned history"
             fi
           done
-          if [ "$found" -eq 0 ]; then echo "No complete H1+M5 datasets"; exit 1; fi
+          if [ "$found" -eq 0 ]; then echo 'No complete H1 and M5 data'; exit 1; fi
+      - name: Strategy and contract diagnostics
+        run: python diagnostics_v133.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: okx-backtest-${{ github.run_id }}
           path: |
             data/download_report.json
+            data/instrument_metadata.json
             output/backtest/
+            output/diagnostics/
