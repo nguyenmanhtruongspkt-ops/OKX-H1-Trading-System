@@ -440,4 +440,124 @@ def run(args):
             "w",
             newline="",
             encoding="utf-8"
-       
+        ) as file:
+            writer = csv.DictWriter(
+                file,
+                fieldnames=list(accepted[0])
+            )
+
+            writer.writeheader()
+            writer.writerows(accepted)
+    else:
+        output.write_text(
+            "NO_ACCEPTED_TRADES\n",
+            encoding="utf-8"
+        )
+
+    report = {
+        "version": "1.3.5B",
+        "symbol": args.symbol,
+        "status": "RESEARCH_ONLY",
+
+        "input_trades": len(trades),
+        "accepted_trades": len(accepted),
+        "rejected_trades": len(rejected),
+
+        "data_hash": sha256(args.h1),
+        "trades_hash": sha256(args.trades),
+
+        "metrics": calculate_metrics(accepted),
+
+        "integration": {
+            "tick_engine": "DIRECT_IMPORT",
+            "tick_engine_used": True,
+            "futures_engine_path": "ODA_REPLAY"
+        },
+
+        "checks": {
+            "tick_alignment": all(
+                row["tick_valid"]
+                for row in accepted
+            ),
+            "risk_compliance": all(
+                row["risk_valid"]
+                for row in accepted
+            ),
+            "margin_compliance": all(
+                row["margin_valid"]
+                for row in accepted
+            )
+        },
+
+        "funding": "NOT_INCLUDED",
+
+        "limitations": [
+            "Single-trade margin evaluation",
+            "No liquidation",
+            "No portfolio equity evolution",
+            "No historical funding",
+            "Candidate replay uses H1 OHLCV",
+            "Baseline and candidate require separate comparison"
+        ],
+
+        "rejections": rejected
+    }
+
+    report_path = output.with_suffix(".json")
+
+    report_path.write_text(
+        json.dumps(
+            report,
+            indent=2,
+            ensure_ascii=False
+        ),
+        encoding="utf-8"
+    )
+
+    print(
+        json.dumps({
+            "symbol": args.symbol,
+            "accepted": len(accepted),
+            "rejected": len(rejected),
+            "report": str(report_path)
+        })
+    )
+
+    if not trades:
+        raise SystemExit(
+            "No input trades to validate"
+        )
+
+    if not accepted:
+        raise SystemExit(
+            "No accepted candidate trades"
+        )
+
+    if not all(report["checks"].values()):
+        raise SystemExit(
+            "Candidate checks failed"
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--trades", required=True)
+    parser.add_argument("--h1", required=True)
+    parser.add_argument("--diagnostics", required=True)
+    parser.add_argument("--symbol", required=True)
+    parser.add_argument("--output", required=True)
+
+    parser.add_argument("--capital", default="350")
+    parser.add_argument("--risk", default="0.005")
+    parser.add_argument("--leverage", default="3")
+    parser.add_argument("--fee-bps", default="5")
+    parser.add_argument("--slippage-bps", default="2")
+
+    args = parser.parse_args()
+
+    run(args)
+
+
+if __name__ == "__main__":
+    main()
