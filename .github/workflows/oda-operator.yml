@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   operate:
-    name: Deploy, Backtest and Report
+    name: Deploy, Validate and Report
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -51,14 +51,10 @@ jobs:
               Path("oda_result.json").read_text()
           )
 
-          if report["status"] != "CANDIDATE_CREATED":
-              raise SystemExit("Deployment failed")
+          assert report["status"] == "CANDIDATE_CREATED"
 
           for filename in report["changed_files"]:
-              if not Path(filename).is_file():
-                  raise SystemExit(
-                      f"Missing file: {filename}"
-                  )
+              assert Path(filename).is_file(), filename
 
           print("Deployment PASS")
           PY
@@ -68,6 +64,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+
           BRANCH=$(python -c \
             "import json; print(json.load(open('oda_result.json'))['branch'])")
 
@@ -78,12 +76,27 @@ jobs:
             --base main \
             --head "$BRANCH" \
             --title "ODA Release $VERSION" \
-            --body "Automated release candidate. Backtest results will be reported separately. Human approval required.")
+            --body "Automated release candidate. Human approval required. No auto-merge.")
 
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
 
-      - name: Run backtest and collect results
+      - name: Determine release type
+        id: release
+        run: |
+          VERSION=$(python -c \
+            "import json; print(json.load(open('oda_result.json'))['version'])")
+
+          if [[ "$VERSION" == TEST-* ]]; then
+            echo "type=deployment_test" >> "$GITHUB_OUTPUT"
+            echo "Deployment test: backtest not required"
+          else
+            echo "type=trading_release" >> "$GITHUB_OUTPUT"
+            echo "Trading release: backtest required"
+          fi
+
+      - name: Trigger and monitor backtest
         id: backtest
+        if: steps.release.outputs.type == 'trading_release'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,15 +104,13 @@ jobs:
         run: |
           set -euo pipefail
 
+          mkdir -p oda_artifacts
+
           BRANCH=$(python -c \
             "import json; print(json.load(open('oda_result.json'))['branch'])")
 
           SHA=$(python -c \
             "import json; print(json.load(open('oda_result.json'))['commit_sha'])")
-
-          mkdir -p oda_artifacts
-
-          echo "Triggering backtest on $BRANCH"
 
           gh workflow run backtest.yml \
             --repo "$REPO" \
@@ -110,7 +121,6 @@ jobs:
           RUN_ID=""
 
           for i in $(seq 1 30); do
-
             RUN_ID=$(gh run list \
               --repo "$REPO" \
               --workflow backtest.yml \
@@ -121,28 +131,23 @@ jobs:
               --jq ".[] | select(.headSha == \"$SHA\") | .databaseId" \
               | head -n 1)
 
-            if [ -n "$RUN_ID" ]; then
-              break
-            fi
-
+            [ -n "$RUN_ID" ] && break
             sleep 5
           done
 
           if [ -z "$RUN_ID" ]; then
-            echo "Backtest run not found"
+            echo "::error::Backtest run not found"
             exit 1
           fi
 
           echo "$RUN_ID" > oda_artifacts/backtest_run_id.txt
 
-          echo "Backtest Run ID: $RUN_ID"
-
           gh run watch "$RUN_ID" \
             --repo "$REPO" \
             --exit-status
 
-      - name: Download backtest artifacts
-        if: always()
+      - name: Collect backtest results
+        if: always() && steps.release.outputs.type == 'trading_release'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -151,12 +156,11 @@ jobs:
           mkdir -p oda_artifacts
 
           if [ -f oda_artifacts/backtest_run_id.txt ]; then
-
             RUN_ID=$(cat oda_artifacts/backtest_run_id.txt)
 
             gh run download "$RUN_ID" \
               --repo "$REPO" \
-              --dir oda_artifacts
+              --dir oda_artifacts || true
 
             gh run view "$RUN_ID" \
               --repo "$REPO" \
@@ -164,11 +168,12 @@ jobs:
               > oda_artifacts/failed_logs.txt 2>&1 || true
           fi
 
-      - name: Generate final ODA report
+      - name: Generate ODA report
         if: always()
         env:
-          PR_URL: ${{ steps.pr.outputs.pr_url }}
+          RELEASE_TYPE: ${{ steps.release.outputs.type }}
           BACKTEST_OUTCOME: ${{ steps.backtest.outcome }}
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
           REPO: ${{ github.repository }}
         run: |
           python - <<'PY'
@@ -181,9 +186,10 @@ jobs:
           if path.exists():
               report = json.loads(path.read_text())
           else:
-              report = {
-                  "status": "DEPLOYMENT_FAILED"
-              }
+              report = {"status": "DEPLOYMENT_FAILED"}
+
+          release_type = os.getenv("RELEASE_TYPE")
+          outcome = os.getenv("BACKTEST_OUTCOME")
 
           run_file = Path(
               "oda_artifacts/backtest_run_id.txt"
@@ -195,15 +201,28 @@ jobs:
               else None
           )
 
-          outcome = os.getenv(
-              "BACKTEST_OUTCOME", "unknown"
-          )
-
           report["pull_request"] = os.getenv("PR_URL")
+          report["release_type"] = release_type
+          report["review_required"] = True
+          report["auto_merge"] = False
+          report["live_trading"] = False
+
+          if report.get("status") == "CANDIDATE_CREATED":
+              if release_type == "deployment_test":
+                  report["status"] = "DEPLOYMENT_TEST_PASS"
+              elif outcome == "success":
+                  report["status"] = "BACKTEST_PASS_REVIEW_REQUIRED"
+              else:
+                  report["status"] = "BACKTEST_FAIL_REVIEW_REQUIRED"
 
           report["backtest"] = {
+              "required": release_type == "trading_release",
+              "outcome": (
+                  "NOT_REQUIRED"
+                  if release_type == "deployment_test"
+                  else outcome
+              ),
               "run_id": backtest_id,
-              "outcome": outcome,
               "run_url": (
                   f"https://github.com/{os.getenv('REPO')}"
                   f"/actions/runs/{backtest_id}"
@@ -211,35 +230,20 @@ jobs:
               )
           }
 
-          report["artifacts_collected"] = [
+          report["artifacts"] = [
               str(p)
               for p in Path("oda_artifacts").rglob("*")
               if p.is_file()
           ]
 
-          report["review_required"] = True
-          report["auto_merge"] = False
-          report["live_trading"] = False
-
-          if report.get("status") == "CANDIDATE_CREATED":
-              report["status"] = (
-                  "BACKTEST_COMPLETED_REVIEW_REQUIRED"
-                  if outcome == "success"
-                  else "BACKTEST_FAILED_REVIEW_REQUIRED"
-              )
-
-          Path("oda_result.json").write_text(
-              json.dumps(
-                  report,
-                  indent=2,
-                  ensure_ascii=False
-              )
+          path.write_text(
+              json.dumps(report, indent=2, ensure_ascii=False)
           )
 
           print(json.dumps(report, indent=2))
           PY
 
-      - name: Upload complete ODA report
+      - name: Upload complete report
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -249,20 +253,10 @@ jobs:
             oda_artifacts/
           if-no-files-found: warn
 
-      - name: Publish summary
-        if: always()
+      - name: Mark failed trading release
+        if: |
+          steps.release.outputs.type == 'trading_release' &&
+          steps.backtest.outcome != 'success'
         run: |
-          echo "## ODA Operator V1.0" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Deployment, PR and backtest processing completed." \
-            >> "$GITHUB_STEP_SUMMARY"
-          echo "Review oda_result.json for the actual outcome." \
-            >> "$GITHUB_STEP_SUMMARY"
-          echo "Human approval required." \
-            >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Mark failed backtest
-        if: steps.backtest.outcome != 'success'
-        run: |
-          echo "::error::Backtest did not complete successfully"
+          echo "::error::Trading release backtest failed"
           exit 1
