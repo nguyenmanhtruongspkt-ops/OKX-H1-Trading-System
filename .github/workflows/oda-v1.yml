@@ -4,18 +4,29 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: oda-v1-development
   cancel-in-progress: false
 
 jobs:
+
+  # ============================================
+  # JOB 1: AI DEVELOPMENT
+  # ============================================
+
   develop:
+    name: AI Development
     runs-on: ubuntu-latest
 
     timeout-minutes: 30
+
+    permissions:
+      contents: read
+
+    outputs:
+      target_version: ${{ steps.version.outputs.target_version }}
 
     steps:
 
@@ -32,32 +43,280 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Configure Git
+      - name: Read target version
+        id: version
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python - <<'PY'
+          import json
+          import os
 
-      - name: Create development branch
-        run: |
-          git switch -c "oda/v1-${GITHUB_RUN_ID}"
+          with open(
+              "oda/version_spec.json",
+              encoding="utf-8"
+          ) as f:
+              spec = json.load(f)
 
-      - name: Run ODA autonomous development
+          version = spec["current_target"]
+
+          with open(
+              os.environ["GITHUB_OUTPUT"],
+              "a",
+              encoding="utf-8"
+          ) as f:
+              f.write(
+                  f"target_version={version}\n"
+              )
+
+          print("Target version:", version)
+          PY
+
+      - name: Run ODA AI Development
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: gemini-3.5-flash-lite
         run: |
           python oda/agent_v1.py
 
-      - name: Run full regression tests
+      - name: Verify development report
         run: |
-          python -m pytest -q
+          python - <<'PY'
+          import json
+          from pathlib import Path
 
-      - name: Commit candidate
+          report_path = Path("oda_report.json")
+
+          if not report_path.exists():
+              raise SystemExit(
+                  "ODA report is missing"
+              )
+
+          report = json.loads(
+              report_path.read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          expected = (
+              "ACCEPTANCE_PASSED_INTEGRATION_PENDING"
+          )
+
+          actual = report.get("status")
+
+          print("ODA status:", actual)
+
+          if actual != expected:
+              raise SystemExit(
+                  "Acceptance Gate failed"
+              )
+
+          if report.get("release_approved") is not False:
+              raise SystemExit(
+                  "Release approval state is invalid"
+              )
+
+          if report.get("integration_verified") is not False:
+              raise SystemExit(
+                  "Unexpected integration approval"
+              )
+
+          if report.get("auto_merge_allowed") is not False:
+              raise SystemExit(
+                  "Auto merge must remain disabled"
+              )
+
+          print(
+              "Development Acceptance Gate PASSED"
+          )
+          PY
+
+      - name: Upload candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: oda-candidate-${{ github.run_id }}
+          path: |
+            oda/candidates/tick_size_v135b.py
+            oda_report.json
+          if-no-files-found: error
+
+      - name: Upload development report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oda-development-failure-${{ github.run_id }}
+          path: oda_report.json
+          if-no-files-found: ignore
+
+
+  # ============================================
+  # JOB 2: INDEPENDENT VALIDATION
+  # ============================================
+
+  validate:
+    name: Independent Validation
+
+    needs: develop
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 20
+
+    permissions:
+      contents: read
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
         run: |
-          git add oda/candidates/tick_size_v135b.py
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Download AI candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: oda-candidate-${{ github.run_id }}
+          path: .
+
+      - name: Check candidate file
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          candidate = Path(
+              "oda/candidates/tick_size_v135b.py"
+          )
+
+          if not candidate.exists():
+              raise SystemExit(
+                  "Candidate module is missing"
+              )
+
+          print(
+              "Candidate module found"
+          )
+          PY
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile \
+            oda/candidates/tick_size_v135b.py
+
+      - name: Run Acceptance Tests
+        run: |
+          python -m pytest \
+            tests/test_oda_v135b_acceptance.py \
+            -q \
+            --junitxml=oda_acceptance.xml
+
+      - name: Run Full Regression Tests
+        run: |
+          python -m pytest \
+            -q \
+            --junitxml=oda_regression.xml
+
+      - name: Verify integration status
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(
+              Path("oda_report.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          if report.get("status") != (
+              "ACCEPTANCE_PASSED_INTEGRATION_PENDING"
+          ):
+              raise SystemExit(
+                  "Invalid acceptance status"
+              )
+
+          print(
+              "Acceptance and regression tests passed"
+          )
+
+          print(
+              "Integration with futures_v135.py "
+              "is still pending technical review"
+          )
+          PY
+
+      - name: Upload validation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oda-validation-${{ github.run_id }}
+          path: |
+            oda_acceptance.xml
+            oda_regression.xml
+          if-no-files-found: warn
+
+
+  # ============================================
+  # JOB 3: PUBLISH REVIEW CANDIDATE
+  # ============================================
+
+  publish:
+    name: Publish Pull Request
+
+    needs:
+      - develop
+      - validate
+
+    if: |
+      needs.develop.result == 'success' &&
+      needs.validate.result == 'success'
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download validated candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: oda-candidate-${{ github.run_id }}
+          path: .
+
+      - name: Configure Git
+        run: |
+          git config user.name \
+            "github-actions[bot]"
+
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Create development branch
+        run: |
+          git switch -c \
+            "oda/v1-${GITHUB_RUN_ID}"
+
+      - name: Commit validated candidate
+        run: |
+          git add \
+            oda/candidates/tick_size_v135b.py
+
           git add oda_report.json
 
-          git commit -m "ODA V1.0 candidate development"
+          git commit \
+            -m "ODA V1.0 validated V1.3.5B candidate"
 
           git push origin HEAD
 
@@ -69,13 +328,30 @@ jobs:
             --base main \
             --head "oda/v1-${GITHUB_RUN_ID}" \
             --title "ODA V1.0 - V1.3.5B Candidate" \
-            --body "Automated development completed. Human review and backtest required before merge."
+            --body "Automated acceptance and regression tests passed. Integration and backtest review are still required. Human approval is mandatory. No auto-merge or live trading."
 
-      - name: Upload development report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: oda-v1-report-${{ github.run_id }}
-          path: |
-            oda_report.json
-          if-no-files-found: warn
+      - name: Publish summary
+        run: |
+          echo "## ODA V1.0 Development" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Target: V1.3.5B" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Acceptance tests: PASSED" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Regression tests: PASSED" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Integration: PENDING" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Release approval: REQUIRED" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Auto merge: DISABLED" \
+            >> "$GITHUB_STEP_SUMMARY"
