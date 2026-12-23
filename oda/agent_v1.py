@@ -232,51 +232,106 @@ def build_prompt(target, previous_error=None):
     )
 
     prompt = f"""
-You are a senior Python engineer.
+You are a senior Python engineer developing
+a research-only OKX Futures backtesting system.
 
-Develop module:
-
-{target["module"]}
-
-Version:
-
+TARGET VERSION:
 {target["id"]}
 
-Requirements:
+MODULE:
+{target["module"]}
 
+BUSINESS REQUIREMENTS:
 {requirements}
 
-Required public functions:
+REQUIRED PUBLIC FUNCTIONS:
 
-round_price(price, tick_size)
+1. round_price(price, tick_size)
 
-validate_trade(side, entry, stop, target)
+2. validate_trade(side, entry, stop, target)
 
-calculate_risk(entry, stop, quantity)
+3. calculate_risk(entry, stop, quantity)
 
-Rules:
+4. normalize_trade(
+       side,
+       entry,
+       stop,
+       target,
+       tick_size
+   )
 
-1. Return Python source code only.
-2. Do not include Markdown.
-3. Do not modify tests.
-4. Do not create network requests.
-5. Do not place trading orders.
-6. Use Decimal.
-7. Reject invalid inputs.
-8. Keep implementation deterministic.
+5. calculate_contracts(
+       entry,
+       stop,
+       capital,
+       risk_fraction,
+       contract_size,
+       lot_size,
+       min_size,
+       leverage
+   )
+
+CONTRACT SIZING REQUIREMENTS:
+
+- Use Decimal for all calculations.
+- Support LONG and SHORT.
+- Reject invalid directions.
+- Reject invalid prices.
+- Reject zero or negative tick sizes.
+- Normalize Entry, Stop Loss and Take Profit.
+- Preserve valid trade brackets.
+- Recalculate risk after rounding.
+- Round contract quantity down to lot size.
+- Reject quantities below minimum order size.
+- Reject positions exceeding risk budget.
+- Reject positions exceeding available initial margin.
+- Reject invalid leverage.
+
+EXPECTED OUTPUT:
+
+normalize_trade returns a dictionary:
+
+{{
+    "entry": Decimal,
+    "stop": Decimal,
+    "target": Decimal
+}}
+
+calculate_contracts returns a dictionary:
+
+{{
+    "contracts": Decimal,
+    "risk_usdt": Decimal,
+    "initial_margin": Decimal
+}}
+
+SECURITY REQUIREMENTS:
+
+- No exchange order execution.
+- No API keys.
+- No network requests.
+- No subprocess execution.
+- No modifications to existing strategies.
+- No modifications to acceptance tests.
+- Deterministic calculations only.
+
+Return complete Python source code.
+Do not include Markdown.
 """
 
     if previous_error:
 
         prompt += f"""
 
-The previous implementation failed.
+PREVIOUS IMPLEMENTATION FAILED.
 
-Error:
+PYTEST OUTPUT:
 
 {previous_error[-6000:]}
 
 Fix the implementation.
+
+Do not modify the tests.
 
 Return the complete corrected Python module.
 """
