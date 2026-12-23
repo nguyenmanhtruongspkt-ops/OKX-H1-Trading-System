@@ -1,0 +1,33 @@
+name: ODA V0.2.1 - GitHub Models Connection Test
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 'GitHub Models model identifier'
+        required: true
+        default: 'openai/gpt-4.1-mini'
+        type: string
+permissions:
+  contents: read
+  models: read
+jobs:
+  connection-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test GitHub Models endpoint
+        env:
+          GH_MODELS_TOKEN: ${{ github.token }}
+          MODEL: ${{ inputs.model }}
+        run: python oda/models_diagnostic.py --model "$MODEL" --output output/models_diagnostic.json
+      - name: Upload safe diagnostic
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oda-models-diagnostic-${{ github.run_id }}
+          path: output/models_diagnostic.json
+          if-no-files-found: warn
