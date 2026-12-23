@@ -1,0 +1,7 @@
+{
+  "version": "TEST-001",
+  "description": "ODA Operator initial test",
+  "files": [
+    "oda/operator_test.txt"
+  ]
+}
