@@ -41,7 +41,7 @@ jobs:
 
       - name: Apply release package
         run: |
-          python oda/operator.py \
+          python oda/release_operator.py \
             --run-id "${{ github.run_id }}" \
             --output oda_result.json
 
