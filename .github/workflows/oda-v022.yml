@@ -1,0 +1,58 @@
+name: ODA V0.2.2 - Gemini candidate
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 'Gemini model available in your free-tier project'
+        required: true
+        default: 'gemini-2.5-flash'
+        type: string
+permissions:
+  contents: write
+  pull-requests: write
+concurrency:
+  group: oda-v022
+  cancel-in-progress: false
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Create isolated branch
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "oda/gemini-v135b-${GITHUB_RUN_ID}"
+      - name: Generate V1.3.5B proposal
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL: ${{ inputs.model }}
+        run: python oda/gemini_orchestrator.py --model "$MODEL" --output oda_proposal.json
+      - name: Validate Python and tests
+        run: |
+          python -m compileall -q oda/candidates tests/test_tick_size_v135b.py
+          python -m pip install -r requirements.txt
+          python -m pytest -q --junitxml=oda_junit.xml
+      - name: Push review branch
+        run: |
+          git add oda/candidates/tick_size_v135b.py tests/test_tick_size_v135b.py oda_proposal.json
+          git commit -m 'ODA V1.3.5B Gemini candidate (review required)'
+          git push origin HEAD
+      - name: Create review PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr create --base main --head "oda/gemini-v135b-${GITHUB_RUN_ID}" --title 'ODA V1.3.5B Gemini proposal' --body 'AI-generated code. Human review and backtest required. No merge or trading actions performed.'
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oda-v022-${{ github.run_id }}
+          path: |
+            oda_proposal.json
+            oda_junit.xml
+          if-no-files-found: warn
