@@ -1,63 +1,731 @@
-"""Research-only OKX linear-swap feasibility overlay; never places orders."""
-import argparse,csv,json,math,pathlib
-from decimal import Decimal,ROUND_FLOOR
+"""
+OKX H1 Futures Simulation Engine
+Version: 1.3.5B
 
-def D(x): return Decimal(str(x))
-def floor_step(x,step):
-    if D(step)<=0: raise ValueError('step must be positive')
-    return (D(x)/D(step)).to_integral_value(rounding=ROUND_FLOOR)*D(step)
-def load_funding(path):
-    if not path: return None
-    events=[]
-    with open(path,newline='',encoding='utf-8-sig') as f:
-        for row in csv.DictReader(f):
-            events.append((int(row['ts']),D(row['rate'])))
-    return sorted(events)
-def process(trades,meta,capital=350,risk=.005,leverage=3,funding=None):
-    if capital<=0 or not 0<risk<=1 or not 0<leverage<=100: raise ValueError('invalid simulation settings')
-    ct=D(meta['ctVal']); lot=D(meta['lotSz']); minimum=D(meta['minSz']); tick=D(meta['tickSz'])
-    if any(v<=0 for v in (ct,lot,minimum,tick)): raise ValueError('invalid contract metadata')
-    result=[]
-    for t in trades:
-        row=dict(t); direction=t['direction']; entry=D(t['entry']); stop=D(t['sl']); exitp=D(t['exit']); start=int(t['entry_ts']); end=int(t['exit_ts'])
-        if direction not in ('LONG','SHORT') or min(entry,stop,exitp)<=0 or start>end: raise ValueError('invalid trade')
-        distance=abs(entry-stop)
-        if distance<=0: raise ValueError('zero stop distance')
-        base_qty=D(capital)*D(risk)/distance
-        contracts=floor_step(base_qty/ct,lot)
-        qty=contracts*ct
-        notional=qty*entry
-        margin=notional/D(leverage)
-        reasons=[]
-        if contracts<minimum: reasons.append('BELOW_MIN_ORDER')
-        if margin>D(capital): reasons.append('INSUFFICIENT_INITIAL_MARGIN')
-        if entry%tick or stop%tick: reasons.append('PRICE_NOT_TICK_ALIGNED')
-        if funding is None: reasons.append('FUNDING_UNAVAILABLE')
-        # Funding cash flows: long pays when rate positive; short receives.
-        funding_cash=None
-        if funding is not None:
-            sign=D(1) if direction=='LONG' else D(-1)
-            funding_cash=sum((-sign*qty*entry*rate for ts,rate in funding if start<ts<=end),D(0))
-        gross=(exitp-entry)*qty*(D(1) if direction=='LONG' else D(-1))
-        # Reuse existing reported per-base fee ratio to avoid double charging.
-        oldqty=D(t['quantity_base_proxy']); fees=D(t['fees_usdt'])*qty/oldqty if oldqty>0 else D(0)
-        net_ex=gross-fees
-        row.update(contracts=str(contracts),quantity_base=str(qty),initial_margin_usdt=str(margin),notional_usdt=str(notional),gross_usdt_recomputed=str(gross),fees_usdt_scaled=str(fees),net_usdt_ex_funding=str(net_ex),funding_usdt=None if funding_cash is None else str(funding_cash),net_usdt_incl_funding=None if funding_cash is None else str(net_ex+funding_cash),feasible=not any(x in reasons for x in ('BELOW_MIN_ORDER','INSUFFICIENT_INITIAL_MARGIN')),flags='|'.join(reasons))
-        result.append(row)
+Modes:
+    baseline
+    candidate
+
+Research only.
+No exchange orders.
+No Telegram messages.
+"""
+
+import argparse
+import csv
+import json
+import hashlib
+
+from pathlib import Path
+from decimal import (
+    Decimal,
+    ROUND_DOWN,
+    ROUND_HALF_UP
+)
+
+
+VERSION = "1.3.5B"
+
+
+def D(value):
+    result = Decimal(str(value))
+
+    if not result.is_finite():
+        raise ValueError("Non-finite numeric value")
+
     return result
 
+
+def floor_step(value, step):
+
+    value = D(value)
+    step = D(step)
+
+    if step <= 0:
+        raise ValueError("Invalid step")
+
+    return (
+        (value / step).to_integral_value(
+            rounding=ROUND_DOWN
+        ) * step
+    )
+
+
+def round_tick(value, tick):
+
+    value = D(value)
+    tick = D(tick)
+
+    if tick <= 0:
+        raise ValueError("Invalid tick size")
+
+    return (
+        (value / tick).to_integral_value(
+            rounding=ROUND_HALF_UP
+        ) * tick
+    )
+
+
+def validate_bracket(side, entry, stop, target):
+
+    if side == "LONG":
+        return stop < entry < target
+
+    if side == "SHORT":
+        return target < entry < stop
+
+    raise ValueError("Invalid direction")
+
+
+def normalize_prices(
+    side,
+    entry,
+    stop,
+    target,
+    tick
+):
+
+    entry = round_tick(entry, tick)
+    stop = round_tick(stop, tick)
+    target = round_tick(target, tick)
+
+    if side == "LONG":
+
+        if stop >= entry:
+            stop = entry - tick
+
+        if target <= entry:
+            target = entry + tick
+
+    elif side == "SHORT":
+
+        if stop <= entry:
+            stop = entry + tick
+
+        if target >= entry:
+            target = entry - tick
+
+    else:
+        raise ValueError("Invalid direction")
+
+    if min(entry, stop, target) <= 0:
+        raise ValueError("Invalid normalized price")
+
+    if not validate_bracket(
+        side, entry, stop, target
+    ):
+        raise ValueError("Invalid price bracket")
+
+    return entry, stop, target
+
+
+def calculate_position(
+    entry,
+    stop,
+    capital,
+    risk_fraction,
+    leverage,
+    ct_val,
+    lot_size,
+    min_size
+):
+
+    values = [
+        entry,
+        stop,
+        capital,
+        risk_fraction,
+        leverage,
+        ct_val,
+        lot_size,
+        min_size
+    ]
+
+    if any(D(value) <= 0 for value in values):
+        raise ValueError("Invalid position parameter")
+
+    risk_budget = capital * risk_fraction
+
+    stop_distance = abs(entry - stop)
+
+    if stop_distance <= 0:
+        raise ValueError("Zero stop distance")
+
+    risk_per_contract = (
+        stop_distance * ct_val
+    )
+
+    margin_per_contract = (
+        entry * ct_val / leverage
+    )
+
+    max_by_risk = (
+        risk_budget / risk_per_contract
+    )
+
+    max_by_margin = (
+        capital / margin_per_contract
+    )
+
+    raw_contracts = min(
+        max_by_risk,
+        max_by_margin
+    )
+
+    contracts = floor_step(
+        raw_contracts,
+        lot_size
+    )
+
+    if contracts < min_size:
+        raise ValueError(
+            "BELOW_MINIMUM_ORDER"
+        )
+
+    quantity_base = contracts * ct_val
+
+    risk_usdt = (
+        stop_distance * quantity_base
+    )
+
+    notional = (
+        entry * quantity_base
+    )
+
+    initial_margin = (
+        notional / leverage
+    )
+
+    if risk_usdt > risk_budget:
+        raise ValueError(
+            "RISK_BUDGET_EXCEEDED"
+        )
+
+    if initial_margin > capital:
+        raise ValueError(
+            "INSUFFICIENT_MARGIN"
+        )
+
+    return {
+        "contracts": contracts,
+        "quantity_base": quantity_base,
+        "risk_usdt": risk_usdt,
+        "risk_budget": risk_budget,
+        "notional": notional,
+        "initial_margin": initial_margin
+    }
+
+
+def load_funding(path):
+
+    if not path:
+        return None
+
+    events = []
+
+    with open(
+        path,
+        newline="",
+        encoding="utf-8-sig"
+    ) as file:
+
+        reader = csv.DictReader(file)
+
+        for row in reader:
+
+            events.append({
+                "ts": int(row["ts"]),
+                "rate": D(row["rate"])
+            })
+
+    return sorted(
+        events,
+        key=lambda item: item["ts"]
+    )
+
+
+def calculate_funding(
+    trade,
+    quantity_base,
+    entry,
+    funding_events
+):
+
+    if funding_events is None:
+        return None
+
+    direction = trade["direction"]
+
+    sign = (
+        D("1")
+        if direction == "LONG"
+        else D("-1")
+    )
+
+    start = int(trade["entry_ts"])
+    end = int(trade["exit_ts"])
+
+    funding_cash = D("0")
+
+    for event in funding_events:
+
+        if start < event["ts"] <= end:
+
+            funding_cash -= (
+                sign
+                * quantity_base
+                * entry
+                * event["rate"]
+            )
+
+    return funding_cash
+
+
+def simulate_trade(
+    trade,
+    metadata,
+    mode,
+    capital,
+    risk_fraction,
+    leverage,
+    fee_bps,
+    funding_events
+):
+
+    if mode not in ("baseline", "candidate"):
+        raise ValueError("Invalid simulation mode")
+
+    side = trade["direction"]
+
+    entry_original = D(trade["entry"])
+    stop_original = D(trade["sl"])
+    target_original = D(trade["tp"])
+
+    exit_price = D(trade["exit"])
+
+    tick = D(metadata["tickSz"])
+    ct_val = D(metadata["ctVal"])
+    lot_size = D(metadata["lotSz"])
+    min_size = D(metadata["minSz"])
+
+    if not validate_bracket(
+        side,
+        entry_original,
+        stop_original,
+        target_original
+    ):
+        raise ValueError("Invalid original trade")
+
+    entry = entry_original
+    stop = stop_original
+    target = target_original
+
+    if mode == "candidate":
+
+        entry, stop, target = normalize_prices(
+            side,
+            entry,
+            stop,
+            target,
+            tick
+        )
+
+    position = calculate_position(
+        entry=entry,
+        stop=stop,
+        capital=capital,
+        risk_fraction=risk_fraction,
+        leverage=leverage,
+        ct_val=ct_val,
+        lot_size=lot_size,
+        min_size=min_size
+    )
+
+    quantity = position["quantity_base"]
+
+    sign = (
+        D("1")
+        if side == "LONG"
+        else D("-1")
+    )
+
+    gross = (
+        (exit_price - entry)
+        * sign
+        * quantity
+    )
+
+    fees = (
+        (entry + exit_price)
+        * quantity
+        * fee_bps
+        / D("10000")
+    )
+
+    net_ex_funding = gross - fees
+
+    funding = calculate_funding(
+        trade,
+        quantity,
+        entry,
+        funding_events
+    )
+
+    net_incl_funding = (
+        None
+        if funding is None
+        else net_ex_funding + funding
+    )
+
+    invalid_tick = any(
+        price % tick != 0
+        for price in (
+            entry,
+            stop,
+            target
+        )
+    )
+
+    return {
+        "strategy": trade["strategy"],
+        "setup": trade["setup"],
+        "direction": side,
+
+        "signal_ts": trade["signal_ts"],
+        "entry_ts": trade["entry_ts"],
+        "exit_ts": trade["exit_ts"],
+
+        "entry_original": str(entry_original),
+        "stop_original": str(stop_original),
+        "target_original": str(target_original),
+
+        "entry": str(entry),
+        "stop": str(stop),
+        "target": str(target),
+        "exit": str(exit_price),
+
+        "contracts": str(
+            position["contracts"]
+        ),
+
+        "quantity_base": str(
+            quantity
+        ),
+
+        "risk_usdt": str(
+            position["risk_usdt"]
+        ),
+
+        "risk_budget": str(
+            position["risk_budget"]
+        ),
+
+        "initial_margin": str(
+            position["initial_margin"]
+        ),
+
+        "gross_usdt": str(gross),
+        "fees_usdt": str(fees),
+
+        "funding_usdt": (
+            None
+            if funding is None
+            else str(funding)
+        ),
+
+        "net_usdt_ex_funding": str(
+            net_ex_funding
+        ),
+
+        "net_usdt_incl_funding": (
+            None
+            if net_incl_funding is None
+            else str(net_incl_funding)
+        ),
+
+        "invalid_tick": invalid_tick,
+        "risk_violation": (
+            position["risk_usdt"]
+            > position["risk_budget"]
+        ),
+
+        "margin_violation": (
+            position["initial_margin"]
+            > capital
+        )
+    }
+
+
+def load_metadata(path, symbol):
+
+    with open(
+        path,
+        encoding="utf-8"
+    ) as file:
+
+        data = json.load(file)
+
+    return data[symbol][
+        "contract_feasibility"
+    ]["fields"]
+
+
+def load_trades(path):
+
+    with open(
+        path,
+        newline="",
+        encoding="utf-8-sig"
+    ) as file:
+
+        return list(csv.DictReader(file))
+
+
+def file_hash(path):
+
+    digest = hashlib.sha256()
+
+    with open(path, "rb") as file:
+
+        while True:
+
+            chunk = file.read(65536)
+
+            if not chunk:
+                break
+
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+def run(args):
+
+    capital = D(args.capital)
+    risk_fraction = D(args.risk)
+    leverage = D(args.leverage)
+    fee_bps = D(args.fee_bps)
+
+    if (
+        capital <= 0
+        or not D("0") < risk_fraction <= D("1")
+        or leverage <= 0
+        or fee_bps < 0
+    ):
+        raise ValueError(
+            "Invalid simulation configuration"
+        )
+
+    metadata = load_metadata(
+        args.diagnostics,
+        args.symbol
+    )
+
+    trades = load_trades(
+        args.trades
+    )
+
+    funding_events = load_funding(
+        args.funding
+    )
+
+    results = []
+
+    rejected = []
+
+    for index, trade in enumerate(trades):
+
+        try:
+
+            result = simulate_trade(
+                trade=trade,
+                metadata=metadata,
+                mode=args.mode,
+                capital=capital,
+                risk_fraction=risk_fraction,
+                leverage=leverage,
+                fee_bps=fee_bps,
+                funding_events=funding_events
+            )
+
+            results.append(result)
+
+        except (ValueError, KeyError) as error:
+
+            rejected.append({
+                "index": index,
+                "reason": str(error)
+            })
+
+    output = Path(args.output)
+
+    output.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    if results:
+
+        with output.open(
+            "w",
+            newline="",
+            encoding="utf-8"
+        ) as file:
+
+            writer = csv.DictWriter(
+                file,
+                fieldnames=list(results[0])
+            )
+
+            writer.writeheader()
+            writer.writerows(results)
+
+    else:
+
+        output.write_text(
+            "NO_ACCEPTED_TRADES\n",
+            encoding="utf-8"
+        )
+
+    report = {
+        "version": VERSION,
+        "mode": args.mode,
+        "symbol": args.symbol,
+
+        "status": "RESEARCH_ONLY",
+
+        "input_trades": len(trades),
+        "accepted_trades": len(results),
+        "rejected_trades": len(rejected),
+
+        "invalid_tick_count": sum(
+            row["invalid_tick"]
+            for row in results
+        ),
+
+        "risk_violations": sum(
+            row["risk_violation"]
+            for row in results
+        ),
+
+        "margin_violations": sum(
+            row["margin_violation"]
+            for row in results
+        ),
+
+        "data_hash": file_hash(
+            args.trades
+        ),
+
+        "configuration": {
+            "capital": str(capital),
+            "risk_fraction": str(risk_fraction),
+            "leverage": str(leverage),
+            "fee_bps": str(fee_bps)
+        },
+
+        "funding": (
+            "NOT_INCLUDED"
+            if funding_events is None
+            else "ESTIMATED_FROM_HISTORICAL_RATES"
+        ),
+
+        "limitations": [
+            "Single-trade margin evaluation",
+            "No maintenance margin",
+            "No liquidation simulation",
+            "No portfolio equity evolution",
+            "Funding uses entry price proxy",
+            "Exit prices are not recalculated from OHLCV"
+        ],
+
+        "rejections": rejected
+    }
+
+    report_path = output.with_suffix(
+        ".json"
+    )
+
+    report_path.write_text(
+        json.dumps(
+            report,
+            indent=2,
+            ensure_ascii=False
+        ),
+        encoding="utf-8"
+    )
+
+    print(
+        json.dumps(
+            {
+                "mode": args.mode,
+                "symbol": args.symbol,
+                "accepted": len(results),
+                "rejected": len(rejected),
+                "report": str(report_path)
+            }
+        )
+    )
+
+
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--trades',required=True);ap.add_argument('--diagnostics',required=True);ap.add_argument('--symbol',required=True);ap.add_argument('--funding');ap.add_argument('--output',required=True);ap.add_argument('--capital',type=float,default=350);ap.add_argument('--risk',type=float,default=.005);ap.add_argument('--leverage',type=float,default=3);args=ap.parse_args()
-    with open(args.diagnostics,encoding='utf-8') as f: diagnostic=json.load(f)
-    meta=diagnostic[args.symbol]['contract_feasibility']['fields']
-    with open(args.trades,newline='',encoding='utf-8-sig') as f: trades=list(csv.DictReader(f))
-    rows=process(trades,meta,args.capital,args.risk,args.leverage,load_funding(args.funding))
-    out=pathlib.Path(args.output);out.parent.mkdir(parents=True,exist_ok=True)
-    if rows:
-        with out.open('w',newline='',encoding='utf-8') as f:
-            writer=csv.DictWriter(f,fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
-    else: out.write_text('NO_TRADES\n',encoding='utf-8')
-    report={'status':'RESEARCH_ONLY_NOT_VALIDATED','symbol':args.symbol,'trades':len(rows),'feasible_count':sum(r['feasible'] for r in rows),'funding':'HISTORICAL_INPUT' if args.funding else 'NOT_INCLUDED','liquidation':'NOT_MODELED','margin':'SINGLE_TRADE_ONLY_NO_PORTFOLIO_NETTING','notes':['Funding uses entry price as mark-price proxy; not exchange-exact','Tick-size mismatch is flagged, not corrected','Fees scaled from baseline; fill/slippage not recalculated','No margin maintenance, liquidation, or equity evolution modeled']}
-    out.with_suffix('.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
-    print(json.dumps(report))
-if __name__=='__main__': main()
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--mode",
+        choices=["baseline", "candidate"],
+        required=True
+    )
+
+    parser.add_argument(
+        "--trades",
+        required=True
+    )
+
+    parser.add_argument(
+        "--diagnostics",
+        required=True
+    )
+
+    parser.add_argument(
+        "--symbol",
+        required=True
+    )
+
+    parser.add_argument(
+        "--output",
+        required=True
+    )
+
+    parser.add_argument(
+        "--funding"
+    )
+
+    parser.add_argument(
+        "--capital",
+        default="350"
+    )
+
+    parser.add_argument(
+        "--risk",
+        default="0.005"
+    )
+
+    parser.add_argument(
+        "--leverage",
+        default="3"
+    )
+
+    parser.add_argument(
+        "--fee-bps",
+        default="5"
+    )
+
+    args = parser.parse_args()
+
+    run(args)
+
+
+if __name__ == "__main__":
+    main()
