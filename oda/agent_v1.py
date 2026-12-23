@@ -408,8 +408,23 @@ def main():
             if passed:
 
                 report["status"] = (
-                    "TESTS_PASSED_REVIEW_REQUIRED"
+                    "ACCEPTANCE_PASSED_INTEGRATION_PENDING"
                 )
+
+                report["release_approved"] = False
+
+                report["integration_verified"] = False
+
+                report["auto_merge_allowed"] = False
+
+                save_report(report)
+
+                print(
+                    "Acceptance tests passed. "
+                    "Integration review still required."
+                )
+
+                return 0
 
                 save_report(report)
 
