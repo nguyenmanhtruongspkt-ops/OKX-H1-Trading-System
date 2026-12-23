@@ -15,11 +15,83 @@ def validate_files(files):
         paths.add(path)
     return files
 
-def request_model(token,model,prompt):
-    body=json.dumps({'model':model,'messages':[{'role':'system','content':'You are a cautious Python coding assistant. Return ONLY JSON object {"files":[{"path":"...","content":"..."}]}. No markdown. Never generate trading orders, secrets, network calls, subprocess, or edits to existing strategy, workflows, or tests.'},{'role':'user','content':prompt}],'temperature':0.1,'max_tokens':6000}).encode()
-    req=urllib.request.Request(ENDPOINT,data=body,headers={'Authorization':'Bearer '+token,'Content-Type':'application/json','Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'},method='POST')
-    with urllib.request.urlopen(req,timeout=90) as r: data=json.load(r)
-    return data['choices'][0]['message']['content']
+def request_model(token, model, prompt):
+    import urllib.error
+
+    body = json.dumps({
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a cautious Python coding assistant. "
+                    "Return ONLY a JSON object containing a files array. "
+                    "Do not include markdown."
+                )
+            },
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ],
+        "temperature": 0.1,
+        "max_tokens": 6000
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        ENDPOINT,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+        },
+        method="POST"
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=90) as response:
+            status = response.status
+            content_type = response.headers.get(
+                "Content-Type", ""
+            )
+            raw = response.read()
+
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(
+            f"GitHub Models HTTP error: {error.code}"
+        ) from None
+
+    except urllib.error.URLError as error:
+        raise RuntimeError(
+            "GitHub Models connection failed"
+        ) from None
+
+    if not raw:
+        raise RuntimeError(
+            f"GitHub Models returned empty response. HTTP {status}"
+        )
+
+    if "json" not in content_type.lower():
+        raise RuntimeError(
+            f"Unexpected Content-Type: {content_type}"
+        )
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+
+    except json.JSONDecodeError:
+        raise RuntimeError(
+            "GitHub Models returned invalid JSON"
+        ) from None
+
+    try:
+        return data["choices"][0]["message"]["content"]
+
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError(
+            "GitHub Models response missing expected fields"
+        ) from None
 
 def apply_proposal(raw,root):
     data=json.loads(raw)
