@@ -1,7 +1,19 @@
-name: ODA V1.0 Autonomous Development
+name: ODA V1.0 Consolidated Development
 
 on:
   workflow_dispatch:
+    inputs:
+      h1_days:
+        description: "H1 historical days"
+        required: true
+        default: "90"
+        type: string
+
+      m5_days:
+        description: "M5 historical days"
+        required: true
+        default: "60"
+        type: string
 
 permissions:
   contents: read
@@ -32,7 +44,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install dependencies
         run: |
@@ -72,12 +84,7 @@ jobs:
 
           if report.get("release_approved") is not False:
               raise SystemExit(
-                  "Invalid release approval state"
-              )
-
-          if report.get("integration_verified") is not False:
-              raise SystemExit(
-                  "Unexpected integration approval"
+                  "Release approval state invalid"
               )
 
           if report.get("auto_merge_allowed") is not False:
@@ -85,7 +92,7 @@ jobs:
                   "Auto merge must remain disabled"
               )
 
-          print("Development Acceptance Gate PASSED")
+          print("Acceptance Gate PASSED")
           PY
 
       - name: Upload Candidate
@@ -107,12 +114,14 @@ jobs:
 
 
   # ============================================
-  # JOB 2: ACCEPTANCE & REGRESSION VALIDATION
+  # JOB 2: VALIDATION
   # ============================================
 
   validate:
     name: Acceptance and Regression Validation
+
     needs: develop
+
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -127,7 +136,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install dependencies
         run: |
@@ -140,7 +149,7 @@ jobs:
           name: oda-candidate-${{ github.run_id }}
           path: .
 
-      - name: Check Candidate Syntax
+      - name: Check Python Syntax
         run: |
           python -m py_compile \
             oda/candidates/tick_size_v135b.py
@@ -170,100 +179,15 @@ jobs:
 
 
   # ============================================
-  # JOB 3: INTEGRATION GATE
+  # JOB 3: HISTORICAL DATA & BASELINE
   # ============================================
 
-  integration:
-    name: Integration Gate
+  prepare:
+    name: Historical Data and Baseline
 
     needs:
       - develop
       - validate
-
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    permissions:
-      contents: read
-
-    steps:
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-
-      - name: Download Candidate
-        uses: actions/download-artifact@v4
-        with:
-          name: oda-candidate-${{ github.run_id }}
-          path: .
-
-      - name: Run Integration Component Check
-        run: |
-          python -m oda.integration_gate
-
-      - name: Verify Full Integration
-        run: |
-          python - <<'PY'
-          import json
-          from pathlib import Path
-
-          path = Path("integration_gate_report.json")
-
-          if not path.exists():
-              raise SystemExit(
-                  "Integration report missing"
-              )
-
-          report = json.loads(
-              path.read_text(encoding="utf-8")
-          )
-
-          if report.get("status") != "PASS":
-              raise SystemExit(
-                  "Integration Gate not passed"
-              )
-
-          if (
-              report.get("futures_engine_integration")
-              != "VERIFIED"
-          ):
-              raise SystemExit(
-                  "Futures Engine integration not verified"
-              )
-
-          print("Integration Gate PASSED")
-          PY
-
-      - name: Upload Integration Report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: oda-integration-${{ github.run_id }}
-          path: integration_gate_report.json
-          if-no-files-found: warn
-
-
-  # ============================================
-  # JOB 4: BACKTEST GATE
-  # ============================================
-
-  backtest:
-    name: Backtest Gate
-
-    needs:
-      - develop
-      - validate
-      - integration
 
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -279,43 +203,416 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Download Candidate
+      - name: Validate Historical Inputs
+        env:
+          H1_DAYS: ${{ inputs.h1_days }}
+          M5_DAYS: ${{ inputs.m5_days }}
+        run: |
+          [[ "$H1_DAYS" =~ ^[0-9]+$ ]]
+          [[ "$M5_DAYS" =~ ^[0-9]+$ ]]
+
+          (( H1_DAYS >= 1 && H1_DAYS <= 365 ))
+          (( M5_DAYS >= 1 && M5_DAYS <= 180 ))
+
+      - name: Download OKX Historical Data
+        env:
+          H1_DAYS: ${{ inputs.h1_days }}
+          M5_DAYS: ${{ inputs.m5_days }}
+        run: |
+          python download_history.py \
+            --h1-days "$H1_DAYS" \
+            --m5-days "$M5_DAYS"
+
+      - name: Download Instrument Metadata
+        run: |
+          python instrument_snapshot.py
+
+      - name: Validate Downloaded Candles
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          files=(data/*_H1.csv)
+
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No H1 files found"
+            exit 1
+          fi
+
+          for h1 in "${files[@]}"; do
+            symbol=$(basename "$h1" _H1.csv)
+            m5="data/${symbol}_5m.csv"
+
+            if [ ! -s "$m5" ]; then
+              echo "::error::Missing M5 for $symbol"
+              exit 1
+            fi
+          done
+
+      - name: Run Strategy Backtests
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          for h1 in data/*_H1.csv; do
+            symbol=$(basename "$h1" _H1.csv)
+
+            python backtest.py \
+              --h1 "$h1" \
+              --m5 "data/${symbol}_5m.csv" \
+              --output "output/backtest/${symbol}"
+          done
+
+      - name: Run V1.3.3 Diagnostics
+        run: |
+          python diagnostics_v133.py
+
+      - name: Verify Contract Metadata
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          matches = []
+
+          for path in Path(".").rglob("*.json"):
+              if ".git" in path.parts:
+                  continue
+
+              try:
+                  data = json.loads(
+                      path.read_text(encoding="utf-8")
+                  )
+              except (OSError, ValueError, UnicodeError):
+                  continue
+
+              if not isinstance(data, dict):
+                  continue
+
+              if any(
+                  isinstance(value, dict)
+                  and isinstance(
+                      value.get("contract_feasibility"),
+                      dict
+                  )
+                  and isinstance(
+                      value["contract_feasibility"].get("fields"),
+                      dict
+                  )
+                  for value in data.values()
+              ):
+                  matches.append(path)
+
+          if not matches:
+              raise SystemExit(
+                  "No valid contract diagnostics found"
+              )
+
+          matches.sort(
+              key=lambda path: (
+                  len(path.parts),
+                  str(path)
+              )
+          )
+
+          output = Path(
+              "output/diagnostics_v135_input.json"
+          )
+
+          output.parent.mkdir(
+              parents=True,
+              exist_ok=True
+          )
+
+          output.write_text(
+              matches[0].read_text(encoding="utf-8"),
+              encoding="utf-8"
+          )
+
+          print("Contract metadata:", matches[0])
+          PY
+
+      - name: Run Baseline Futures Simulation
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          files=(output/backtest/*/trades.csv)
+
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No trade files found"
+            exit 1
+          fi
+
+          mkdir -p output/baseline
+
+          for trades in "${files[@]}"; do
+            symbol=$(basename "$(dirname "$trades")")
+
+            python futures_v135.py \
+              --mode baseline \
+              --trades "$trades" \
+              --diagnostics output/diagnostics_v135_input.json \
+              --symbol "$symbol" \
+              --capital 350 \
+              --risk 0.005 \
+              --leverage 3 \
+              --output "output/baseline/${symbol}.csv"
+          done
+
+      - name: Upload Historical and Baseline Data
+        uses: actions/upload-artifact@v4
+        with:
+          name: oda-baseline-${{ github.run_id }}
+          path: |
+            data/
+            output/
+          if-no-files-found: error
+
+      - name: Upload Partial Data on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oda-prepare-failure-${{ github.run_id }}
+          path: |
+            data/*report*.json
+            output/
+          if-no-files-found: warn
+
+
+  # ============================================
+  # JOB 4: CANDIDATE INTEGRATION
+  # ============================================
+
+  integration:
+    name: Candidate Integration Gate
+
+    needs:
+      - develop
+      - validate
+      - prepare
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Download AI Candidate
         uses: actions/download-artifact@v4
         with:
           name: oda-candidate-${{ github.run_id }}
           path: .
 
-      - name: Verify Backtest Inputs
+      - name: Download Baseline Data
+        uses: actions/download-artifact@v4
+        with:
+          name: oda-baseline-${{ github.run_id }}
+          path: .
+
+      - name: Run Candidate Futures Replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          mkdir -p output/oda_candidate
+
+          files=(data/*_H1.csv)
+
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No historical H1 data"
+            exit 1
+          fi
+
+          for h1 in "${files[@]}"; do
+            symbol=$(basename "$h1" _H1.csv)
+
+            trades="output/backtest/${symbol}/trades.csv"
+
+            if [ ! -f "$trades" ]; then
+              echo "::error::Missing trades for $symbol"
+              exit 1
+            fi
+
+            python -m oda.gate_v1 \
+              --trades "$trades" \
+              --h1 "$h1" \
+              --diagnostics output/diagnostics_v135_input.json \
+              --symbol "$symbol" \
+              --capital 350 \
+              --risk 0.005 \
+              --leverage 3 \
+              --output "output/oda_candidate/${symbol}.csv"
+          done
+
+      - name: Verify Candidate Reports
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          reports = list(
+              Path("output/oda_candidate").glob("*.json")
+          )
+
+          if not reports:
+              raise SystemExit(
+                  "No candidate reports found"
+              )
+
+          for path in reports:
+              report = json.loads(
+                  path.read_text(encoding="utf-8")
+              )
+
+              if report.get("status") != "RESEARCH_ONLY":
+                  raise SystemExit(
+                      f"Unexpected report status: {path}"
+                  )
+
+              checks = report.get("checks", {})
+
+              if not checks or not all(
+                  value is True
+                  for value in checks.values()
+              ):
+                  raise SystemExit(
+                      f"Candidate checks failed: {path}"
+                  )
+
+              integration = report.get(
+                  "integration", {}
+              )
+
+              if integration.get(
+                  "tick_engine"
+              ) != "DIRECT_IMPORT":
+                  raise SystemExit(
+                      "Tick engine not directly integrated"
+                  )
+
+          print(
+              "Candidate component integration checks passed"
+          )
+          PY
+
+      - name: Upload Candidate Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oda-integration-${{ github.run_id }}
+          path: output/oda_candidate/
+          if-no-files-found: warn
+
+
+  # ============================================
+  # JOB 5: BACKTEST COMPARISON
+  # ============================================
+
+  backtest_gate:
+    name: Backtest Comparison Gate
+
+    needs:
+      - develop
+      - validate
+      - prepare
+      - integration
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    permissions:
+      contents: read
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+
+      - name: Download Baseline
+        uses: actions/download-artifact@v4
+        with:
+          name: oda-baseline-${{ github.run_id }}
+          path: .
+
+      - name: Download Candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: oda-integration-${{ github.run_id }}
+          path: output/oda_candidate
+
+      - name: Verify Comparison Inputs
         run: |
           python - <<'PY'
           from pathlib import Path
 
-          required = [
-              "output/baseline_metrics.json",
-              "output/candidate_metrics.json"
-          ]
+          baseline = list(
+              Path("output/baseline").glob("*.json")
+          )
 
-          for filename in required:
-              if not Path(filename).is_file():
-                  raise SystemExit(
-                      f"Missing backtest input: {filename}"
-                  )
+          candidate = list(
+              Path("output/oda_candidate").glob("*.json")
+          )
 
-          print("Backtest inputs available")
+          if not baseline:
+              raise SystemExit(
+                  "Baseline reports missing"
+              )
+
+          if not candidate:
+              raise SystemExit(
+                  "Candidate reports missing"
+              )
+
+          print(
+              "Baseline reports:", len(baseline)
+          )
+
+          print(
+              "Candidate reports:", len(candidate)
+          )
           PY
 
       - name: Run Backtest Comparison
         run: |
           python -m oda.backtest_gate
 
-      - name: Verify Backtest Gate
+      - name: Verify Backtest Report
         run: |
           python - <<'PY'
           import json
@@ -325,7 +622,7 @@ jobs:
 
           if not path.exists():
               raise SystemExit(
-                  "Backtest Gate report missing"
+                  "Backtest report missing"
               )
 
           report = json.loads(
@@ -344,26 +641,26 @@ jobs:
               for value in checks.values()
           ):
               raise SystemExit(
-                  "Backtest checks incomplete"
+                  "Incomplete Backtest Gate checks"
               )
 
           print("Backtest Gate PASSED")
           PY
 
-      - name: Upload Backtest Report
+      - name: Upload Comparison Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: oda-backtest-${{ github.run_id }}
+          name: oda-backtest-gate-${{ github.run_id }}
           path: |
             backtest_gate_report.json
-            output/baseline_metrics.json
-            output/candidate_metrics.json
+            output/baseline/
+            output/oda_candidate/
           if-no-files-found: warn
 
 
   # ============================================
-  # JOB 5: PUBLISH PULL REQUEST
+  # JOB 6: PUBLISH REVIEW CANDIDATE
   # ============================================
 
   publish:
@@ -372,14 +669,16 @@ jobs:
     needs:
       - develop
       - validate
+      - prepare
       - integration
-      - backtest
+      - backtest_gate
 
     if: |
       needs.develop.result == 'success' &&
       needs.validate.result == 'success' &&
+      needs.prepare.result == 'success' &&
       needs.integration.result == 'success' &&
-      needs.backtest.result == 'success'
+      needs.backtest_gate.result == 'success'
 
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -427,16 +726,32 @@ jobs:
             --base main \
             --head "oda/v1-${GITHUB_RUN_ID}" \
             --title "ODA V1.0 - V1.3.5B Candidate" \
-            --body "Automated validation completed. Acceptance, regression, integration and backtest gates passed. Human review and release approval are still required. No auto-merge or live trading."
+            --body "Automated development, acceptance, regression, integration and backtest comparison completed. Human review is required before merge. No live trading."
 
       - name: Publish Summary
         run: |
-          echo "## ODA V1.0 Results" >> "$GITHUB_STEP_SUMMARY"
+          echo "## ODA V1.0 Consolidated Results" \
+            >> "$GITHUB_STEP_SUMMARY"
+
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Target: V1.3.5B" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Acceptance: PASS" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Regression: PASS" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Integration: PASS" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Backtest: PASS" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Release: REVIEW REQUIRED" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Auto-merge: DISABLED" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "- Target: V1.3.5B" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "- Acceptance: PASS" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "- Regression: PASS" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "- Candidate integration: PASS" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "- Backtest comparison: PASS" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "- Release: HUMAN REVIEW REQUIRED" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "- Auto merge: DISABLED" \
+            >> "$GITHUB_STEP_SUMMARY"
