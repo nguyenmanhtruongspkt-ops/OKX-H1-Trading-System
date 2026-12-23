@@ -1,0 +1,32 @@
+name: ODA V0.2.3 - Gemini Model Discovery
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 'Optional model ID to probe; leave empty to only list models'
+        required: false
+        default: ''
+        type: string
+permissions:
+  contents: read
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: List Gemini models and optional connection probe
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL: ${{ inputs.model }}
+        run: python oda/gemini_discovery.py --model "$MODEL" --output output/gemini_discovery.json
+      - name: Upload discovery report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oda-v023-${{ github.run_id }}
+          path: output/gemini_discovery.json
+          if-no-files-found: warn
