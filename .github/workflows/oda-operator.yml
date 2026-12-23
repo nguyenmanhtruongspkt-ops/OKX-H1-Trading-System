@@ -1,58 +1,268 @@
 name: ODA Operator V1.0
+
 on:
   workflow_dispatch:
+
 permissions:
   contents: write
   pull-requests: write
+  actions: write
+
 concurrency:
   group: oda-operator
   cancel-in-progress: false
+
 jobs:
   operate:
-    name: Deploy and Validate Release
+    name: Deploy, Backtest and Report
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 90
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
+
       - name: Configure Git
         run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-      - name: Apply release package
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Deploy release
         run: |
-          python oda/release_operator.py --run-id '${{ github.run_id }}' --output oda_result.json
-      - name: Validate release package
+          python oda/release_operator.py \
+            --run-id "${{ github.run_id }}" \
+            --output oda_result.json
+
+      - name: Validate deployment
         run: |
           python - <<'PY'
           import json
           from pathlib import Path
-          report=json.loads(Path('oda_result.json').read_text(encoding='utf-8'))
-          if report.get('status') != 'CANDIDATE_CREATED':
-              raise SystemExit('Release was not applied')
-          for name in report.get('changed_files',[]):
-              if not Path(name).is_file():
-                  raise SystemExit('Missing deployed file: '+name)
-          print('Release package validated')
+
+          report = json.loads(
+              Path("oda_result.json").read_text()
+          )
+
+          if report["status"] != "CANDIDATE_CREATED":
+              raise SystemExit("Deployment failed")
+
+          for filename in report["changed_files"]:
+              if not Path(filename).is_file():
+                  raise SystemExit(
+                      f"Missing file: {filename}"
+                  )
+
+          print("Deployment PASS")
           PY
+
       - name: Create Pull Request
+        id: pr
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          BRANCH=$(python -c \
+            "import json; print(json.load(open('oda_result.json'))['branch'])")
+
+          VERSION=$(python -c \
+            "import json; print(json.load(open('oda_result.json'))['version'])")
+
+          PR_URL=$(gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "ODA Release $VERSION" \
+            --body "Automated release candidate. Backtest results will be reported separately. Human approval required.")
+
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Run backtest and collect results
+        id: backtest
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
           set -euo pipefail
-          BRANCH=$(python -c "import json; print(json.load(open('oda_result.json'))['branch'])")
-          VERSION=$(python -c "import json; print(json.load(open('oda_result.json'))['version'])")
-          gh pr create --base main --head "$BRANCH" --title "ODA Release $VERSION" --body 'Automated deployment candidate; human review required. Package validation only; strategy tests and backtest not run. No auto-merge.'
-      - name: Upload ODA report
+
+          BRANCH=$(python -c \
+            "import json; print(json.load(open('oda_result.json'))['branch'])")
+
+          SHA=$(python -c \
+            "import json; print(json.load(open('oda_result.json'))['commit_sha'])")
+
+          mkdir -p oda_artifacts
+
+          echo "Triggering backtest on $BRANCH"
+
+          gh workflow run backtest.yml \
+            --repo "$REPO" \
+            --ref "$BRANCH" \
+            -f h1_days=90 \
+            -f m5_days=60
+
+          RUN_ID=""
+
+          for i in $(seq 1 30); do
+
+            RUN_ID=$(gh run list \
+              --repo "$REPO" \
+              --workflow backtest.yml \
+              --branch "$BRANCH" \
+              --event workflow_dispatch \
+              --limit 20 \
+              --json databaseId,headSha \
+              --jq ".[] | select(.headSha == \"$SHA\") | .databaseId" \
+              | head -n 1)
+
+            if [ -n "$RUN_ID" ]; then
+              break
+            fi
+
+            sleep 5
+          done
+
+          if [ -z "$RUN_ID" ]; then
+            echo "Backtest run not found"
+            exit 1
+          fi
+
+          echo "$RUN_ID" > oda_artifacts/backtest_run_id.txt
+
+          echo "Backtest Run ID: $RUN_ID"
+
+          gh run watch "$RUN_ID" \
+            --repo "$REPO" \
+            --exit-status
+
+      - name: Download backtest artifacts
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p oda_artifacts
+
+          if [ -f oda_artifacts/backtest_run_id.txt ]; then
+
+            RUN_ID=$(cat oda_artifacts/backtest_run_id.txt)
+
+            gh run download "$RUN_ID" \
+              --repo "$REPO" \
+              --dir oda_artifacts
+
+            gh run view "$RUN_ID" \
+              --repo "$REPO" \
+              --log-failed \
+              > oda_artifacts/failed_logs.txt 2>&1 || true
+          fi
+
+      - name: Generate final ODA report
+        if: always()
+        env:
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+          BACKTEST_OUTCOME: ${{ steps.backtest.outcome }}
+          REPO: ${{ github.repository }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("oda_result.json")
+
+          if path.exists():
+              report = json.loads(path.read_text())
+          else:
+              report = {
+                  "status": "DEPLOYMENT_FAILED"
+              }
+
+          run_file = Path(
+              "oda_artifacts/backtest_run_id.txt"
+          )
+
+          backtest_id = (
+              run_file.read_text().strip()
+              if run_file.exists()
+              else None
+          )
+
+          outcome = os.getenv(
+              "BACKTEST_OUTCOME", "unknown"
+          )
+
+          report["pull_request"] = os.getenv("PR_URL")
+
+          report["backtest"] = {
+              "run_id": backtest_id,
+              "outcome": outcome,
+              "run_url": (
+                  f"https://github.com/{os.getenv('REPO')}"
+                  f"/actions/runs/{backtest_id}"
+                  if backtest_id else None
+              )
+          }
+
+          report["artifacts_collected"] = [
+              str(p)
+              for p in Path("oda_artifacts").rglob("*")
+              if p.is_file()
+          ]
+
+          report["review_required"] = True
+          report["auto_merge"] = False
+          report["live_trading"] = False
+
+          if report.get("status") == "CANDIDATE_CREATED":
+              report["status"] = (
+                  "BACKTEST_COMPLETED_REVIEW_REQUIRED"
+                  if outcome == "success"
+                  else "BACKTEST_FAILED_REVIEW_REQUIRED"
+              )
+
+          Path("oda_result.json").write_text(
+              json.dumps(
+                  report,
+                  indent=2,
+                  ensure_ascii=False
+              )
+          )
+
+          print(json.dumps(report, indent=2))
+          PY
+
+      - name: Upload complete ODA report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: oda-result-${{ github.run_id }}
-          path: oda_result.json
+          name: oda-complete-${{ github.run_id }}
+          path: |
+            oda_result.json
+            oda_artifacts/
           if-no-files-found: warn
+
+      - name: Publish summary
+        if: always()
+        run: |
+          echo "## ODA Operator V1.0" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Deployment, PR and backtest processing completed." \
+            >> "$GITHUB_STEP_SUMMARY"
+          echo "Review oda_result.json for the actual outcome." \
+            >> "$GITHUB_STEP_SUMMARY"
+          echo "Human approval required." \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Mark failed backtest
+        if: steps.backtest.outcome != 'success'
+        run: |
+          echo "::error::Backtest did not complete successfully"
+          exit 1
