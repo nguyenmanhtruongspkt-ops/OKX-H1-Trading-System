@@ -1,0 +1,61 @@
+name: ODA V0.2 - AI candidate
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 'GitHub Models model identifier'
+        required: true
+        default: 'openai/gpt-4.1-mini'
+        type: string
+permissions:
+  contents: write
+  pull-requests: write
+  models: read
+concurrency:
+  group: oda-v02
+  cancel-in-progress: false
+jobs:
+  propose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Create unique candidate branch
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -b "oda/ai-v135b-${GITHUB_RUN_ID}"
+      - name: Generate bounded candidate with GitHub Models
+        env:
+          GH_MODELS_TOKEN: ${{ github.token }}
+          MODEL: ${{ inputs.model }}
+        run: python oda/orchestrator.py --model "$MODEL" --output oda_proposal.json
+      - name: Syntax check and tests
+        run: |
+          python -m compileall -q oda/candidates tests/test_tick_size_v135b.py
+          python -m pip install -r requirements.txt
+          python -m pytest -q --junitxml=oda_junit.xml
+      - name: Commit candidate and push branch
+        run: |
+          git add oda/candidates/tick_size_v135b.py tests/test_tick_size_v135b.py oda_proposal.json
+          git commit -m 'ODA V1.3.5B AI candidate for review'
+          git push origin HEAD
+      - name: Create review PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr create --base main --head "oda/ai-v135b-${GITHUB_RUN_ID}" --title 'ODA V1.3.5B AI candidate' --body 'AI-generated code. Unit tests passed. Review required; no merge, no live trading. Not certified.'
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oda-v02-${{ github.run_id }}
+          path: |
+            oda_proposal.json
+            oda_junit.xml
+          if-no-files-found: warn
