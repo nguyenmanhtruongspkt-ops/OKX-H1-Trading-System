@@ -10,11 +10,11 @@ import argparse
 import csv
 import json
 import time
-import urllib.parse
-import urllib.request
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 
 VERSION = "1.3.5C"
@@ -34,10 +34,13 @@ SYMBOLS = (
 
 
 def D(value):
-    result = Decimal(str(value))
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, TypeError):
+        raise ValueError("Invalid decimal value")
 
     if not result.is_finite():
-        raise ValueError("Non-finite numeric value")
+        raise ValueError("Non-finite decimal value")
 
     return result
 
@@ -45,23 +48,12 @@ def D(value):
 def validate_timestamp(value):
     timestamp = int(value)
 
-    if timestamp <= 0:
-        raise ValueError("Invalid timestamp")
-
-    # All internal timestamps use milliseconds.
-    if timestamp < 10**12:
+    if not 10**12 <= timestamp < 10**14:
         raise ValueError(
             "Timestamp must be Unix milliseconds"
         )
 
     return timestamp
-
-
-def validate_symbol(symbol):
-    if symbol not in SYMBOLS:
-        raise ValueError(
-            f"Unsupported instrument: {symbol}"
-        )
 
 
 def read_csv(path):
@@ -74,14 +66,15 @@ def read_csv(path):
 
 
 def write_csv(path, rows):
+    if not rows:
+        raise ValueError("No rows to write")
+
     path = Path(path)
+
     path.parent.mkdir(
         parents=True,
         exist_ok=True
     )
-
-    if not rows:
-        raise ValueError("No rows to write")
 
     with path.open(
         "w",
@@ -97,8 +90,29 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
+def normalize_funding_event(event):
+    timestamp = validate_timestamp(
+        event["fundingTime"]
+    )
+
+    rate = event.get("realizedRate")
+
+    if rate in (None, ""):
+        raise ValueError(
+            "Missing realized funding rate"
+        )
+
+    return {
+        "ts": timestamp,
+        "rate": D(rate),
+    }
+
+
 def fetch_funding_page(symbol, before=None):
-    validate_symbol(symbol)
+    if symbol not in SYMBOLS:
+        raise ValueError(
+            f"Unsupported instrument: {symbol}"
+        )
 
     params = {
         "instId": symbol,
@@ -108,22 +122,22 @@ def fetch_funding_page(symbol, before=None):
     if before is not None:
         params["before"] = str(before)
 
-    url = API + "?" + urllib.parse.urlencode(params)
+    url = API + "?" + urlencode(params)
 
-    request = urllib.request.Request(
+    request = Request(
         url,
         headers={
             "User-Agent": "OKX-H1-Research/1.3.5C"
         }
     )
 
-    with urllib.request.urlopen(
+    with urlopen(
         request,
         timeout=30
     ) as response:
         payload = json.load(response)
 
-    if payload.get("code") != "0":
+    if str(payload.get("code")) != "0":
         raise RuntimeError(
             f"OKX funding API error: {payload}"
         )
@@ -131,39 +145,18 @@ def fetch_funding_page(symbol, before=None):
     return payload.get("data", [])
 
 
-def normalize_funding_event(event):
-    timestamp = validate_timestamp(
-        event["fundingTime"]
-    )
-
-    raw_rate = event.get("realizedRate")
-
-    if raw_rate in (None, ""):
-        raise ValueError(
-            "Missing realized funding rate"
-        )
-
-    return {
-        "ts": timestamp,
-        "rate": D(raw_rate),
-    }
-
-
 def fetch_funding_history(
     symbol,
     start_ts,
     end_ts,
-    max_pages=50
+    max_pages=100
 ):
     """
-    Download historical funding events.
+    Fetch historical realized funding rates.
 
-    Pagination uses OKX's before cursor.
-    The returned dataset must be checked for
-    completeness before being used for PnL.
+    Fails if pagination cannot reach
+    the beginning of the requested period.
     """
-
-    validate_symbol(symbol)
 
     start_ts = validate_timestamp(start_ts)
     end_ts = validate_timestamp(end_ts)
@@ -173,7 +166,7 @@ def fetch_funding_history(
 
     events = {}
     cursor = None
-    exhausted = False
+    reached_start = False
 
     for _ in range(max_pages):
         page = fetch_funding_page(
@@ -182,7 +175,6 @@ def fetch_funding_history(
         )
 
         if not page:
-            exhausted = True
             break
 
         timestamps = []
@@ -190,37 +182,48 @@ def fetch_funding_history(
         for raw in page:
             event = normalize_funding_event(raw)
 
-            ts = event["ts"]
-            timestamps.append(ts)
+            timestamp = event["ts"]
+            timestamps.append(timestamp)
 
-            if start_ts < ts <= end_ts:
-                events[ts] = event
+            if start_ts < timestamp <= end_ts:
+                if (
+                    timestamp in events
+                    and events[timestamp] != event["rate"]
+                ):
+                    raise ValueError(
+                        "Conflicting funding event"
+                    )
+
+                events[timestamp] = event["rate"]
 
         oldest = min(timestamps)
 
         if oldest <= start_ts:
-            exhausted = True
+            reached_start = True
             break
 
-        next_cursor = oldest
-
-        if cursor is not None and next_cursor >= cursor:
+        if cursor is not None and oldest >= cursor:
             raise RuntimeError(
-                "Funding pagination did not advance"
+                "Funding pagination stalled"
             )
 
-        cursor = next_cursor
+        cursor = oldest
 
         time.sleep(0.15)
 
-    return {
-        "symbol": symbol,
-        "events": sorted(
-            events.values(),
-            key=lambda item: item["ts"]
-        ),
-        "history_reached_start": exhausted,
-    }
+    if not reached_start:
+        raise RuntimeError(
+            "FUNDING_DATA_INCOMPLETE: "
+            "History did not reach start"
+        )
+
+    return [
+        {
+            "ts": timestamp,
+            "rate": rate,
+        }
+        for timestamp, rate in sorted(events.items())
+    ]
 
 
 def calculate_funding(
@@ -232,14 +235,17 @@ def calculate_funding(
     events
 ):
     """
-    Funding cashflow.
+    Funding cashflow estimate.
 
-    Positive funding:
+    Positive rate:
       LONG pays
       SHORT receives
 
-    Uses entry price as notional proxy.
-    This is an estimate, not exact settlement PnL.
+    Entry price is used as notional proxy.
+
+    Funding at exact entry/exit boundaries
+    is excluded because execution ordering
+    is not available.
     """
 
     if direction not in ("LONG", "SHORT"):
@@ -248,7 +254,7 @@ def calculate_funding(
     entry_ts = validate_timestamp(entry_ts)
     exit_ts = validate_timestamp(exit_ts)
 
-    if exit_ts <= entry_ts:
+    if exit_ts < entry_ts:
         raise ValueError("Invalid holding period")
 
     quantity = D(quantity_base)
@@ -257,33 +263,39 @@ def calculate_funding(
     if quantity <= 0 or price <= 0:
         raise ValueError("Invalid position")
 
-    sign = D("1") if direction == "LONG" else D("-1")
+    sign = (
+        D("1")
+        if direction == "LONG"
+        else D("-1")
+    )
 
     total = D("0")
     count = 0
-
     seen = set()
 
     for event in events:
-        ts = validate_timestamp(event["ts"])
+        timestamp = validate_timestamp(
+            event["ts"]
+        )
 
-        if ts in seen:
+        if timestamp in seen:
             raise ValueError(
                 "Duplicate funding timestamp"
             )
 
-        seen.add(ts)
+        seen.add(timestamp)
 
-        if entry_ts < ts <= exit_ts:
+        if entry_ts < timestamp < exit_ts:
             rate = D(event["rate"])
 
-            total -= (
-                sign
+            cashflow = (
+                -sign
                 * quantity
                 * price
                 * rate
             )
 
+            total += cashflow
             count += 1
 
     return {
@@ -292,53 +304,111 @@ def calculate_funding(
     }
 
 
-def merge_trades(
+def match_trades(
     simulated_trades,
     original_trades,
-    events
+    tick_size
 ):
     """
-    Original and simulated trades must preserve
-    identical row ordering.
+    Match trades using strategy, setup,
+    direction, exit and price bracket.
 
-    Reject mismatched inputs rather than
-    silently assigning incorrect timestamps.
+    Reject ambiguous matching.
+
+    No silent row-position matching.
     """
 
     if len(simulated_trades) != len(original_trades):
         raise ValueError(
-            "Trade counts differ. "
-            "A stable trade ID mapping is required."
+            "TRADE_ALIGNMENT_INCOMPLETE: "
+            "Trade counts differ"
         )
+
+    tick = D(tick_size)
+
+    if tick <= 0:
+        raise ValueError("Invalid tick size")
+
+    unused = set(range(len(original_trades)))
+    matches = []
+
+    for simulated in simulated_trades:
+        candidates = []
+
+        for index in unused:
+            original = original_trades[index]
+
+            identity = (
+                "strategy",
+                "setup",
+                "direction",
+            )
+
+            if any(
+                simulated.get(key) != original.get(key)
+                for key in identity
+            ):
+                continue
+
+            if D(simulated["exit"]) != D(original["exit"]):
+                continue
+
+            price_fields = (
+                ("entry", "entry"),
+                ("sl", "sl"),
+                ("tp", "tp"),
+            )
+
+            if any(
+                abs(
+                    D(simulated[left])
+                    - D(original[right])
+                ) > tick / D("2")
+                for left, right in price_fields
+            ):
+                continue
+
+            candidates.append(index)
+
+        if len(candidates) != 1:
+            raise ValueError(
+                "TRADE_ALIGNMENT_AMBIGUOUS: "
+                f"{len(candidates)} matches found"
+            )
+
+        index = candidates[0]
+
+        unused.remove(index)
+
+        matches.append(
+            (
+                simulated,
+                original_trades[index]
+            )
+        )
+
+    return matches
+
+
+def merge_trades(
+    simulated_trades,
+    original_trades,
+    events,
+    tick_size
+):
+    matches = match_trades(
+        simulated_trades,
+        original_trades,
+        tick_size
+    )
 
     results = []
 
-    for simulated, original in zip(
-        simulated_trades,
-        original_trades
-    ):
-        for key in (
-            "strategy",
-            "setup",
-            "direction"
-        ):
-            if simulated.get(key) != original.get(key):
-                raise ValueError(
-                    f"Trade alignment mismatch: {key}"
-                )
-
-        entry_ts = validate_timestamp(
-            original["entry_ts"]
-        )
-
-        exit_ts = validate_timestamp(
-            original["exit_ts"]
-        )
-
+    for simulated, original in matches:
         funding = calculate_funding(
             direction=simulated["direction"],
-            entry_ts=entry_ts,
-            exit_ts=exit_ts,
+            entry_ts=original["entry_ts"],
+            exit_ts=original["exit_ts"],
             quantity_base=simulated["quantity_base"],
             reference_price=simulated["entry"],
             events=events,
@@ -349,20 +419,31 @@ def merge_trades(
         )
 
         net_after = (
-            net_before + funding["funding_usdt"]
+            net_before
+            + funding["funding_usdt"]
         )
 
         result = dict(simulated)
 
         result.update({
-            "entry_ts": entry_ts,
-            "exit_ts": exit_ts,
+            "entry_ts": original["entry_ts"],
+            "exit_ts": original["exit_ts"],
+
             "funding_usdt": str(
                 funding["funding_usdt"]
             ),
-            "funding_events": funding["funding_events"],
-            "net_usdt_incl_funding": str(net_after),
-            "funding_method": "ENTRY_NOTIONAL_PROXY",
+
+            "funding_events": funding[
+                "funding_events"
+            ],
+
+            "net_usdt_incl_funding": str(
+                net_after
+            ),
+
+            "funding_method": (
+                "ENTRY_NOTIONAL_PROXY"
+            ),
         })
 
         results.append(result)
@@ -370,7 +451,7 @@ def merge_trades(
     return results
 
 
-def build_report(symbol, rows, funding_download):
+def build_report(symbol, rows, events):
     before = sum(
         (
             D(row["net_usdt_ex_funding"])
@@ -379,7 +460,7 @@ def build_report(symbol, rows, funding_download):
         D("0")
     )
 
-    funding_total = sum(
+    funding = sum(
         (
             D(row["funding_usdt"])
             for row in rows
@@ -387,32 +468,38 @@ def build_report(symbol, rows, funding_download):
         D("0")
     )
 
-    after = before + funding_total
-
-    history_complete = funding_download[
-        "history_reached_start"
-    ]
+    after = before + funding
 
     return {
         "version": VERSION,
         "symbol": symbol,
+
         "status": (
-            "FUNDING_ESTIMATE_READY"
-            if history_complete
-            else "FUNDING_DATA_INCOMPLETE"
+            "FUNDING_ESTIMATE_NOT_CERTIFIED"
         ),
+
         "trades": len(rows),
+
+        "funding_events_downloaded": len(events),
+
         "net_before_funding_usdt": str(before),
-        "funding_total_usdt": str(funding_total),
+
+        "funding_total_usdt": str(funding),
+
         "net_after_funding_usdt": str(after),
-        "funding_events_downloaded": len(
-            funding_download["events"]
+
+        "funding_method": (
+            "ENTRY_NOTIONAL_PROXY"
         ),
-        "funding_method": "ENTRY_NOTIONAL_PROXY",
-        "funding_history_reached_start": history_complete,
+
         "funding_settlement_exact": False,
+
+        "funding_continuity_verified": False,
+
         "liquidation": "NOT_MODELED",
+
         "portfolio_margin": "NOT_MODELED",
+
         "research_only": True,
     }
 
@@ -436,13 +523,21 @@ def main():
     )
 
     parser.add_argument(
+        "--diagnostics",
+        required=True
+    )
+
+    parser.add_argument(
         "--output",
         required=True
     )
 
     args = parser.parse_args()
 
-    validate_symbol(args.symbol)
+    if args.symbol not in SYMBOLS:
+        raise ValueError(
+            "Unsupported instrument"
+        )
 
     simulated = read_csv(args.simulated)
     original = read_csv(args.original)
@@ -450,46 +545,65 @@ def main():
     if not simulated or not original:
         raise ValueError("Empty trade input")
 
-    timestamps = []
+    with open(
+        args.diagnostics,
+        encoding="utf-8"
+    ) as file:
+        diagnostics = json.load(file)
 
-    for trade in original:
-        timestamps.extend([
-            validate_timestamp(trade["entry_ts"]),
-            validate_timestamp(trade["exit_ts"]),
-        ])
+    tick = D(
+        diagnostics[args.symbol][
+            "contract_feasibility"
+        ]["fields"]["tickSz"]
+    )
 
-    start_ts = min(timestamps)
-    end_ts = max(timestamps)
+    matches = match_trades(
+        simulated,
+        original,
+        tick
+    )
 
-    funding_download = fetch_funding_history(
+    start_ts = min(
+        validate_timestamp(
+            trade["entry_ts"]
+        )
+        for _, trade in matches
+    )
+
+    end_ts = max(
+        validate_timestamp(
+            trade["exit_ts"]
+        )
+        for _, trade in matches
+    )
+
+    events = fetch_funding_history(
         args.symbol,
         start_ts,
         end_ts
     )
 
-    if not funding_download["history_reached_start"]:
-        raise RuntimeError(
-            "FUNDING_DATA_INCOMPLETE: "
-            "Historical coverage not established"
-        )
-
     results = merge_trades(
         simulated,
         original,
-        funding_download["events"]
+        events,
+        tick
     )
 
-    write_csv(args.output, results)
+    write_csv(
+        args.output,
+        results
+    )
 
     report = build_report(
         args.symbol,
         results,
-        funding_download
+        events
     )
 
-    report_path = Path(args.output).with_suffix(
-        ".json"
-    )
+    report_path = Path(
+        args.output
+    ).with_suffix(".json")
 
     report_path.write_text(
         json.dumps(
@@ -499,8 +613,13 @@ def main():
         encoding="utf-8"
     )
 
-    print(json.dumps(report, indent=2))
+    print(
+        json.dumps(
+            report,
+            indent=2
+        )
+    )
 
 
-if __name__ == "__mainn__":
+if __name__ == "__main__":
     main()
