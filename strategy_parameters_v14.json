@@ -1,0 +1,13 @@
+{
+  "in_sample_fraction": "0.70",
+  "minimum_is_accepted": 15,
+  "candidate_strategy_sets": [
+    ["S1"],
+    ["S2"],
+    ["S3"],
+    ["S1", "S2"],
+    ["S1", "S3"],
+    ["S2", "S3"],
+    ["S1", "S2", "S3"]
+  ]
+}
