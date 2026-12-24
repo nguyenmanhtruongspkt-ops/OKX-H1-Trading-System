@@ -51,7 +51,7 @@ jobs:
           python -m pip install pytest
 
       # ==========================================
-      # 2. INPUT VALIDATION
+      # 2. VALIDATE INPUTS
       # ==========================================
 
       - name: Validate inputs
@@ -122,8 +122,7 @@ jobs:
           github-token: ${{ github.token }}
 
       # ==========================================
-      # 5. LOCATE AND VALIDATE ARTIFACTS
-      # FIX: RECURSIVE FILE DISCOVERY
+      # 5. VALIDATE ARTIFACT STRUCTURE
       # ==========================================
 
       - name: Locate and validate artifacts
@@ -133,11 +132,7 @@ jobs:
           mkdir -p output/v135c
           mkdir -p output/v135d
 
-          echo "=== V1.3.5C artifact structure ==="
-          find imported_c -type f | sort
-
-          echo "=== V1.3.5D artifact structure ==="
-          find imported_d -type f | sort
+          echo "Validating V1.3.5C artifacts"
 
           symbols=(
             BTC-USDT-SWAP
@@ -148,35 +143,29 @@ jobs:
           )
 
           for symbol in "${symbols[@]}"; do
-            mapfile -t matches < <(
-              find imported_c \
-                -type f \
-                -name "${symbol}.csv"
-            )
+            source="imported_c/output/v135c/${symbol}.csv"
 
-            if (( ${#matches[@]} != 1 )); then
-              echo "::error::Expected exactly one CSV for $symbol, found ${#matches[@]}"
+            [[ -s "$source" ]] || {
+              echo "::error::Missing V1.3.5C file: $source"
               exit 1
-            fi
+            }
 
-            cp "${matches[0]}" \
+            cp "$source" \
               "output/v135c/${symbol}.csv"
 
             echo "Validated V1.3.5C: $symbol"
           done
 
-          mapfile -t decisions < <(
-            find imported_d \
-              -type f \
-              -name "decisions.csv"
-          )
+          echo "Validating V1.3.5D artifact"
 
-          if (( ${#decisions[@]} != 1 )); then
-            echo "::error::Expected exactly one decisions.csv, found ${#decisions[@]}"
+          decisions="imported_d/decisions.csv"
+
+          [[ -s "$decisions" ]] || {
+            echo "::error::Missing V1.3.5D decisions.csv"
             exit 1
-          fi
+          }
 
-          cp "${decisions[0]}" \
+          cp "$decisions" \
             output/v135d/decisions.csv
 
           echo "Artifact validation PASS"
