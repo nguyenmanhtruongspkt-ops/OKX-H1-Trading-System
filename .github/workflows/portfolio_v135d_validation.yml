@@ -1,0 +1,84 @@
+name: OKX V1.3.5D Portfolio Validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: 'Successful V1.3.5D Integration run ID'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  portfolio-validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Validate run ID
+        env:
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]] || {
+            echo '::error::Invalid source_run_id'
+            exit 1
+          }
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile portfolio_audit_v135d.py
+
+      - name: Download V1.3.5D artifact
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.source_run_id }}
+          pattern: okx-portfolio-v135d-*
+          merge-multiple: true
+          path: imported
+          github-token: ${{ github.token }}
+
+      - name: Locate portfolio files
+        run: |
+          set -euo pipefail
+
+          mkdir -p output/v135d
+
+          for file in decisions.csv equity.csv report.json; do
+            source="imported/$file"
+
+            if [[ ! -s "$source" ]]; then
+              source="imported/output/v135d/$file"
+            fi
+
+            [[ -s "$source" ]] || {
+              echo "::error::Missing $file"
+              exit 1
+            }
+
+            cp "$source" "output/v135d/$file"
+          done
+
+      - name: Run portfolio audit
+        run: |
+          python portfolio_audit_v135d.py \
+            --input output/v135d \
+            --output output/v135d_validation
+
+      - name: Upload validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: okx-v135d-validation-${{ github.run_number }}
+          path: output/v135d_validation/
+          if-no-files-found: warn
