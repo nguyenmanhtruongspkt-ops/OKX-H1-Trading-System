@@ -94,7 +94,26 @@ jobs:
 
       - name: Run V1.3.4 backtests
         run: |
-          python backtest.py
+          set -euo pipefail
+          shopt -s nullglob
+
+          files=(data/*_H1.csv)
+
+          (( ${#files[@]} > 0 )) || {
+            echo '::error::No H1 files found'
+            exit 1
+          }
+
+          for h1 in "${files[@]}"; do
+            symbol="$(basename "$h1" _H1.csv)"
+
+            echo "Backtesting: $symbol"
+
+            python backtest.py \
+              --h1 "$h1" \
+              --m5 "data/${symbol}_5m.csv" \
+              --output "output/backtest/${symbol}"
+          done
 
       - name: Run V1.3.3 diagnostics
         run: |
