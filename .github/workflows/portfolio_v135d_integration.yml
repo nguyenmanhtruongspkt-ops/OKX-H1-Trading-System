@@ -1,0 +1,304 @@
+name: OKX V1.3.5D Portfolio Integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: 'Successful V1.3.5C backtest run ID'
+        required: true
+        type: string
+
+      capital:
+        description: 'Shared portfolio capital (USDT)'
+        required: true
+        default: '350'
+        type: string
+
+      max_margin_fraction:
+        description: 'Maximum portfolio margin fraction'
+        required: true
+        default: '0.8'
+        type: string
+
+      max_risk_fraction:
+        description: 'Maximum portfolio risk fraction'
+        required: true
+        default: '0.02'
+        type: string
+
+      max_positions:
+        description: 'Maximum simultaneous positions'
+        required: true
+        default: '3'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  portfolio-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+
+      # ==========================================
+      # 1. CHECKOUT
+      # ==========================================
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+
+      # ==========================================
+      # 2. VALIDATE INPUTS
+      # ==========================================
+
+      - name: Validate inputs
+        env:
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          CAPITAL: ${{ inputs.capital }}
+          MAX_MARGIN: ${{ inputs.max_margin_fraction }}
+          MAX_RISK: ${{ inputs.max_risk_fraction }}
+          MAX_POSITIONS: ${{ inputs.max_positions }}
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          from decimal import Decimal, InvalidOperation
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          run_id = os.environ["SOURCE_RUN_ID"]
+
+          if not run_id.isdigit() or int(run_id) <= 0:
+              fail("Invalid source_run_id")
+
+          try:
+              capital = Decimal(os.environ["CAPITAL"])
+              margin = Decimal(os.environ["MAX_MARGIN"])
+              risk = Decimal(os.environ["MAX_RISK"])
+              positions = int(os.environ["MAX_POSITIONS"])
+          except (InvalidOperation, ValueError):
+              fail("Invalid portfolio parameters")
+
+          if not all(
+              value.is_finite()
+              for value in (capital, margin, risk)
+          ):
+              fail("Non-finite portfolio parameters")
+
+          if capital <= 0:
+              fail("Capital must be positive")
+
+          if not 0 < margin <= 1:
+              fail("max_margin_fraction must be (0,1]")
+
+          if not 0 < risk <= 1:
+              fail("max_risk_fraction must be (0,1]")
+
+          if not 1 <= positions <= 5:
+              fail("max_positions must be 1-5")
+
+          print("Portfolio inputs validated")
+          PY
+
+      # ==========================================
+      # 3. UNIT TESTS
+      # ==========================================
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile portfolio_v135d.py
+          python -m py_compile tests/test_portfolio_v135d.py
+
+      - name: Run portfolio unit tests
+        run: |
+          python -m pytest -q tests/test_portfolio_v135d.py
+
+      # ==========================================
+      # 4. DOWNLOAD V1.3.5C ARTIFACT
+      # ==========================================
+
+      - name: Download V1.3.5C artifact
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.source_run_id }}
+          pattern: okx-backtest-v135-*
+          merge-multiple: true
+          path: imported
+          github-token: ${{ github.token }}
+
+      # ==========================================
+      # 5. VALIDATE ARTIFACT STRUCTURE
+      # ==========================================
+
+      - name: Validate V1.3.5C files
+        run: |
+          set -euo pipefail
+
+          symbols=(
+            BTC-USDT-SWAP
+            ETH-USDT-SWAP
+            SOL-USDT-SWAP
+            BNB-USDT-SWAP
+            OKB-USDT-SWAP
+          )
+
+          for symbol in "${symbols[@]}"; do
+            file="imported/output/v135c/${symbol}.csv"
+            report="imported/output/v135c/${symbol}.json"
+
+            [[ -s "$file" ]] || {
+              echo "::error::Missing $file"
+              exit 1
+            }
+
+            [[ -s "$report" ]] || {
+              echo "::error::Missing $report"
+              exit 1
+            }
+
+            echo "Validated: $symbol"
+          done
+
+      # ==========================================
+      # 6. RUN PORTFOLIO SIMULATION
+      # ==========================================
+
+      - name: Run V1.3.5D portfolio simulation
+        env:
+          CAPITAL: ${{ inputs.capital }}
+          MAX_MARGIN: ${{ inputs.max_margin_fraction }}
+          MAX_RISK: ${{ inputs.max_risk_fraction }}
+          MAX_POSITIONS: ${{ inputs.max_positions }}
+        run: |
+          python portfolio_v135d.py \
+            --input imported/output/v135c \
+            --output output/v135d \
+            --capital "$CAPITAL" \
+            --max-margin-fraction "$MAX_MARGIN" \
+            --max-risk-fraction "$MAX_RISK" \
+            --max-positions "$MAX_POSITIONS"
+
+      # ==========================================
+      # 7. VALIDATE OUTPUT
+      # ==========================================
+
+      - name: Validate portfolio report
+        run: |
+          python - <<'PY'
+          import csv
+          import json
+          import pathlib
+          import sys
+          from decimal import Decimal
+
+          root = pathlib.Path("output/v135d")
+
+          required = [
+              root / "decisions.csv",
+              root / "equity.csv",
+              root / "report.json",
+          ]
+
+          for path in required:
+              if not path.is_file() or path.stat().st_size == 0:
+                  print(f"::error::Missing output: {path}")
+                  sys.exit(1)
+
+          report = json.loads(
+              (root / "report.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          with (root / "decisions.csv").open(
+              newline="",
+              encoding="utf-8"
+          ) as file:
+              decisions = list(csv.DictReader(file))
+
+          with (root / "equity.csv").open(
+              newline="",
+              encoding="utf-8"
+          ) as file:
+              equity = list(csv.DictReader(file))
+
+          accepted = sum(
+              row["decision"] == "ACCEPT"
+              for row in decisions
+          )
+
+          rejected = sum(
+              row["decision"] == "REJECT"
+              for row in decisions
+          )
+
+          if accepted != report["accepted"]:
+              print("::error::Accepted count mismatch")
+              sys.exit(1)
+
+          if rejected != report["rejected"]:
+              print("::error::Rejected count mismatch")
+              sys.exit(1)
+
+          if len(equity) != accepted:
+              print("::error::Equity events mismatch")
+              sys.exit(1)
+
+          initial = Decimal(
+              report["initial_capital_usdt"]
+          )
+
+          final = Decimal(
+              report["final_equity_usdt"]
+          )
+
+          net = Decimal(
+              report["net_pnl_usdt"]
+          )
+
+          if final - initial != net:
+              print("::error::Portfolio PnL mismatch")
+              sys.exit(1)
+
+          drawdown = Decimal(
+              report["max_drawdown_fraction"]
+          )
+
+          if drawdown < 0:
+              print("::error::Invalid drawdown")
+              sys.exit(1)
+
+          print("Portfolio integration validation PASS")
+          print(json.dumps(report, indent=2))
+          PY
+
+      # ==========================================
+      # 8. UPLOAD REPORTS
+      # ==========================================
+
+      - name: Upload V1.3.5D reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: okx-portfolio-v135d-${{ github.run_number }}
+          path: output/v135d/
+          if-no-files-found: warn
