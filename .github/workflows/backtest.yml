@@ -8,6 +8,7 @@ on:
         required: true
         default: '90'
         type: string
+
       m5_days:
         description: 'M5 history days'
         required: true
@@ -21,9 +22,11 @@ jobs:
   backtest:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+
     defaults:
       run:
         shell: bash
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -46,85 +49,201 @@ jobs:
           H1_DAYS: ${{ inputs.h1_days }}
           M5_DAYS: ${{ inputs.m5_days }}
         run: |
-          [[ "$H1_DAYS" =~ ^[0-9]+$ && "$M5_DAYS" =~ ^[0-9]+$ ]] || { echo '::error::Days must be integers'; exit 1; }
-          (( H1_DAYS >= 1 && H1_DAYS <= 365 && M5_DAYS >= 1 && M5_DAYS <= 180 )) || { echo '::error::Days outside supported research range'; exit 1; }
+          [[ "$H1_DAYS" =~ ^[0-9]+$ && "$M5_DAYS" =~ ^[0-9]+$ ]] || {
+            echo '::error::Days must be integers'
+            exit 1
+          }
+
+          (( H1_DAYS >= 1 && H1_DAYS <= 365 && M5_DAYS >= 1 && M5_DAYS <= 180 )) || {
+            echo '::error::Days outside supported research range'
+            exit 1
+          }
 
       - name: Download real OKX candles
         env:
           H1_DAYS: ${{ inputs.h1_days }}
           M5_DAYS: ${{ inputs.m5_days }}
-        run: python download_history.py --h1-days "$H1_DAYS" --m5-days "$M5_DAYS"
+        run: |
+          python download_history.py \
+            --h1-days "$H1_DAYS" \
+            --m5-days "$M5_DAYS"
 
       - name: Instrument snapshot
         run: python instrument_snapshot.py
 
       - name: Validate candles
         run: |
+          set -euo pipefail
           shopt -s nullglob
+
           files=(data/*_H1.csv)
-          (( ${#files[@]} > 0 )) || { echo '::error::No H1 files'; exit 1; }
+
+          (( ${#files[@]} > 0 )) || {
+            echo '::error::No H1 files'
+            exit 1
+          }
+
           for h1 in "${files[@]}"; do
             symbol="$(basename "$h1" _H1.csv)"
-            [[ -s "data/${symbol}_5m.csv" ]] || { echo "::error::Missing M5 for $symbol"; exit 1; }
+
+            [[ -s "data/${symbol}_5m.csv" ]] || {
+              echo "::error::Missing M5 for $symbol"
+              exit 1
+            }
           done
 
       - name: Run V1.3.4 backtests
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-          for h1 in data/*_H1.csv; do
-            symbol="$(basename "$h1" _H1.csv)"
-            echo "Backtesting $symbol"
-            python backtest.py --h1 "$h1" --m5 "data/${symbol}_5m.csv" --output "output/backtest/$symbol"
-          done
+          python backtest.py
 
       - name: Run V1.3.3 diagnostics
-        run: python diagnostics_v133.py
+        run: |
+          python diagnostics_v133.py
 
       - name: Locate and normalize diagnostics
         run: |
           python - <<'PY'
-          import json, pathlib, sys
-          matches=[]
-          for p in pathlib.Path('.').rglob('*.json'):
-              if '.git' in p.parts or '.venv' in p.parts or 'node_modules' in p.parts:
-                  continue
+          import json
+          import pathlib
+          import sys
+
+          root = pathlib.Path("output")
+
+          matches = []
+
+          for path in root.rglob("*.json"):
               try:
-                  data=json.loads(p.read_text(encoding='utf-8'))
+                  data = json.loads(
+                      path.read_text(encoding="utf-8")
+                  )
               except (OSError, ValueError, UnicodeError):
                   continue
-              if isinstance(data,dict) and any(isinstance(v,dict) and isinstance(v.get('contract_feasibility'),dict) and isinstance(v['contract_feasibility'].get('fields'),dict) for v in data.values()):
-                  matches.append(p)
+
+              if not isinstance(data, dict):
+                  continue
+
+              valid = any(
+                  isinstance(value, dict)
+                  and isinstance(
+                      value.get("contract_feasibility"),
+                      dict
+                  )
+                  and isinstance(
+                      value["contract_feasibility"].get(
+                          "fields"
+                      ),
+                      dict
+                  )
+                  for value in data.values()
+              )
+
+              if valid:
+                  matches.append(path)
+
           if not matches:
-              print('::error::No diagnostics JSON with contract_feasibility.fields found')
+              print(
+                  "::error::No diagnostics JSON "
+                  "with contract_feasibility.fields found"
+              )
               sys.exit(1)
-          matches.sort(key=lambda p: (p.name not in ('diagnostics.json','diagnostics_v133.json'), len(p.parts),str(p)))
-          chosen=matches[0]
-          out=pathlib.Path('output/diagnostics_v135_input.json')
-          out.parent.mkdir(parents=True,exist_ok=True)
-          out.write_text(chosen.read_text(encoding='utf-8'),encoding='utf-8')
-          print('Diagnostics source:',chosen)
+
+          matches.sort(
+              key=lambda p: (
+                  p.name not in (
+                      "diagnostics.json",
+                      "diagnostics_v133.json"
+                  ),
+                  len(p.parts),
+                  str(p)
+              )
+          )
+
+          chosen = matches[0]
+
+          output = pathlib.Path(
+              "output/diagnostics_v135_input.json"
+          )
+
+          output.parent.mkdir(
+              parents=True,
+              exist_ok=True
+          )
+
+          output.write_text(
+              chosen.read_text(encoding="utf-8"),
+              encoding="utf-8"
+          )
+
+          print("Diagnostics source:", chosen)
           PY
 
       - name: Audit V1.3.4 artifacts
-        run: python audit_v134.py --input output/backtest --output output/audit_v134.json
+        run: |
+          python audit_v134.py \
+            --input output/backtest \
+            --output output/audit_v134.json
 
       - name: Run V1.3.5 Futures feasibility
         run: |
           set -euo pipefail
           shopt -s nullglob
+
           files=(output/backtest/*/trades.csv)
-          (( ${#files[@]} > 0 )) || { echo '::error::No trades.csv files'; exit 1; }
+
+          (( ${#files[@]} > 0 )) || {
+            echo '::error::No trades.csv files'
+            exit 1
+          }
+
           mkdir -p output/v135
+
           for trades in "${files[@]}"; do
             symbol="$(basename "$(dirname "$trades")")"
+
             echo "Futures feasibility: $symbol"
+
             python futures_v135.py \
               --trades "$trades" \
               --diagnostics output/diagnostics_v135_input.json \
               --symbol "$symbol" \
-              --capital 350 --risk 0.005 --leverage 3 \
+              --capital 350 \
+              --risk 0.005 \
+              --leverage 3 \
               --output "output/v135/${symbol}.csv"
+          done
+
+      - name: Run V1.3.5C Historical Funding
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          files=(output/v135/*-USDT-SWAP.csv)
+
+          (( ${#files[@]} > 0 )) || {
+            echo '::error::No V1.3.5B CSV files'
+            exit 1
+          }
+
+          mkdir -p output/v135c
+
+          for simulated in "${files[@]}"; do
+            symbol="$(basename "$simulated" .csv)"
+
+            original="output/backtest/${symbol}/trades.csv"
+
+            [[ -s "$original" ]] || {
+              echo "::error::Missing original trades for $symbol"
+              exit 1
+            }
+
+            echo "Historical Funding: $symbol"
+
+            python funding_v135c.py \
+              --symbol "$symbol" \
+              --simulated "$simulated" \
+              --original "$original" \
+              --diagnostics output/diagnostics_v135_input.json \
+              --output "output/v135c/${symbol}.csv"
           done
 
       - name: Upload all reports
