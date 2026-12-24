@@ -1,0 +1,38 @@
+name: OKX V1.3.5D Portfolio Evaluation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portfolio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pytest
+        run: |
+          python -m pip install pytest
+
+      - name: Check syntax
+        run: |
+          python -m py_compile portfolio_v135d.py
+          python -m py_compile tests/test_portfolio_v135d.py
+
+      - name: Run portfolio unit tests
+        run: |
+          python -m pytest -q tests/test_portfolio_v135d.py
+
+      - name: Preflight completed
+        run: |
+          echo "V1.3.5D portfolio unit tests completed."
