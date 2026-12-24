@@ -1,0 +1,74 @@
+name: OKX V1.4 Unified Research
+
+on:
+  workflow_dispatch:
+    inputs:
+      v135d_run_id:
+        description: 'Successful V1.3.5D Portfolio Integration run ID'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pytest
+        run: |
+          python -m pip install pytest
+
+      - name: Check syntax and unit tests
+        run: |
+          python -m py_compile strategy_research_v14.py
+          python -m py_compile tests/test_strategy_research_v14.py
+          python -m pytest -q tests/test_strategy_research_v14.py
+
+      - name: Download V1.3.5D artifact
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.v135d_run_id }}
+          pattern: okx-portfolio-v135d-*
+          merge-multiple: true
+          path: imported
+          github-token: ${{ github.token }}
+
+      - name: Verify source and run research
+        run: |
+          set -euo pipefail
+
+          if [[ -s imported/decisions.csv ]]; then
+            source=imported/decisions.csv
+
+          elif [[ -s imported/output/v135d/decisions.csv ]]; then
+            source=imported/output/v135d/decisions.csv
+
+          else
+            echo '::error::V1.3.5D decisions.csv missing or incorrect run ID'
+            exit 1
+          fi
+
+          python strategy_research_v14.py \
+            --decisions "$source" \
+            --config strategy_parameters_v14.json \
+            --output output/v14
+
+      - name: Upload V1.4 report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: okx-v14-research-${{ github.run_number }}
+          path: output/v14/
+          if-no-files-found: warn
