@@ -1,0 +1,12 @@
+[
+  {
+    "signal_id": "V17-DEMO-001",
+    "symbol": "BTC-USDT-SWAP",
+    "strategy": "S1",
+    "direction": "LONG",
+    "entry": "100",
+    "sl": "95",
+    "tp": "110",
+    "timestamp": "1700000000000"
+  }
+]
