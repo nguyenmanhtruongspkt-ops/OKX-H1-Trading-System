@@ -1,0 +1,72 @@
+name: OKX V1.5 Unified Walk-Forward
+
+on:
+  workflow_dispatch:
+    inputs:
+      v135c_run_id:
+        description: 'Successful V1.3.5C backtest run ID'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  walkforward:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pytest
+        run: |
+          python -m pip install pytest
+
+      - name: Check syntax and unit tests
+        run: |
+          python -m py_compile walkforward_v15.py
+          python -m py_compile tests/test_walkforward_v15.py
+          python -m pytest -q tests/test_walkforward_v15.py
+
+      - name: Download V1.3.5C artifact
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.v135c_run_id }}
+          pattern: okx-backtest-v135-*
+          merge-multiple: true
+          path: imported
+          github-token: ${{ github.token }}
+
+      - name: Validate source and run
+        run: |
+          set -euo pipefail
+
+          for symbol in BTC ETH SOL BNB OKB; do
+            file="imported/output/v135c/${symbol}-USDT-SWAP.csv"
+
+            [[ -s "$file" ]] || {
+              echo "::error::Missing V1.3.5C file: $file"
+              exit 1
+            }
+          done
+
+          python walkforward_v15.py \
+            --input imported/output/v135c \
+            --config walkforward_v15.json \
+            --output output/v15
+
+      - name: Upload V1.5 reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: okx-v15-walkforward-${{ github.run_number }}
+          path: output/v15/
+          if-no-files-found: warn
