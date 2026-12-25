@@ -1,0 +1,9 @@
+{
+  "train_days": 30,
+  "test_days": 10,
+  "min_train_trades": 5,
+  "capital": "350",
+  "max_margin_fraction": "0.8",
+  "max_risk_fraction": "0.02",
+  "max_positions": 3
+}
