@@ -1,0 +1,22 @@
+{
+  "scenarios": [
+    {
+      "name": "baseline",
+      "extra_fee_bps": "0",
+      "extra_slippage_bps": "0",
+      "stop_gap_bps": "0"
+    },
+    {
+      "name": "moderate",
+      "extra_fee_bps": "2",
+      "extra_slippage_bps": "5",
+      "stop_gap_bps": "0"
+    },
+    {
+      "name": "severe",
+      "extra_fee_bps": "5",
+      "extra_slippage_bps": "15",
+      "stop_gap_bps": "20"
+    }
+  ]
+}
