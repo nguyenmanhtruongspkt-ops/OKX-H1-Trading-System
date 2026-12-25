@@ -1,0 +1,48 @@
+name: OKX V1.7 Forward Paper Trading
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  paper-trading:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pytest
+        run: |
+          python -m pip install pytest
+
+      - name: Check syntax
+        run: |
+          python -m py_compile paper_trading_v17.py
+          python -m py_compile tests/test_paper_trading_v17.py
+
+      - name: Run unit tests
+        run: |
+          python -m pytest -q tests/test_paper_trading_v17.py
+
+      - name: Run paper trading engine
+        run: |
+          python paper_trading_v17.py \
+            --signals paper_signals_v17.json \
+            --state output/v17/portfolio.json \
+            --report output/v17/report.json
+
+      - name: Upload paper trading reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: okx-paper-v17-${{ github.run_number }}
+          path: output/v17/
+          if-no-files-found: error
