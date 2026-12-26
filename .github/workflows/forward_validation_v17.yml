@@ -1,0 +1,48 @@
+name: OKX V1.7 Integration Validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pytest
+        run: |
+          python -m pip install pytest
+
+      - name: Check syntax
+        run: |
+          python -m py_compile \
+            forward_adapter_v17.py \
+            forward_market_v17.py \
+            forward_state_v17.py \
+            forward_monitor_v17.py \
+            tests/test_integration_v17.py
+
+      - name: Run integration tests
+        run: |
+          python -m pytest \
+            -v tests/test_integration_v17.py \
+            --junitxml=validation_v17.xml
+
+      - name: Upload validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: okx-v17-validation-${{ github.run_id }}
+          path: validation_v17.xml
+          if-no-files-found: warn
