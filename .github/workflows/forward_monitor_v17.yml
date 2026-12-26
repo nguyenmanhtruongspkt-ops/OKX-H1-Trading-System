@@ -1,0 +1,123 @@
+name: OKX V1.7 Forward Monitor
+
+on:
+  workflow_dispatch:
+    inputs:
+      scanner_run_id:
+        description: 'Successful scan.yml run ID'
+        required: true
+        type: string
+
+      previous_monitor_run_id:
+        description: 'Previous successful V1.7 monitor run ID'
+        required: false
+        type: string
+
+      initialize:
+        description: 'FIRST RUN ONLY: initialize 350 USDT'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: okx-forward-v17-state
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Validate run inputs
+        env:
+          SCAN: ${{ inputs.scanner_run_id }}
+          PREV: ${{ inputs.previous_monitor_run_id }}
+          INIT: ${{ inputs.initialize }}
+        run: |
+          [[ "$SCAN" =~ ^[0-9]+$ ]] || exit 1
+
+          if [[ "$INIT" == 'true' ]]; then
+            [[ -z "$PREV" ]] || exit 1
+          else
+            [[ "$PREV" =~ ^[0-9]+$ ]] || exit 1
+          fi
+
+      - name: Test engine
+        run: |
+          python -m py_compile forward_*_v17.py
+          python -m pip install pytest
+          python -m pytest -q tests/test_forward_v17.py
+
+      - name: Download scanner output
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.scanner_run_id }}
+          name: diagnostic-${{ inputs.scanner_run_id }}
+          github-token: ${{ github.token }}
+          path: imported/scanner
+
+      - name: Download previous portfolio
+        if: ${{ !inputs.initialize }}
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.previous_monitor_run_id }}
+          name: okx-forward-v17-${{ inputs.previous_monitor_run_id }}
+          github-token: ${{ github.token }}
+          path: imported/previous
+
+      - name: Run paper monitor
+        env:
+          INIT: ${{ inputs.initialize }}
+        run: |
+          set -euo pipefail
+
+          if [[ -f imported/scanner/signals.json ]]; then
+            SIGNALS=imported/scanner/signals.json
+          elif [[ -f imported/scanner/output/signals.json ]]; then
+            SIGNALS=imported/scanner/output/signals.json
+          else
+            echo '::error::Scanner artifact lacks signals.json'
+            exit 1
+          fi
+
+          mkdir -p output/forward17
+
+          if [[ "$INIT" == 'true' ]]; then
+            python forward_monitor_v17.py \
+              --signals "$SIGNALS" \
+              --state output/forward17/portfolio.json \
+              --initialize
+          else
+            test -s imported/previous/portfolio.json || {
+              echo '::error::Previous state missing'
+              exit 1
+            }
+
+            cp imported/previous/portfolio.json \
+              output/forward17/portfolio.json
+
+            python forward_monitor_v17.py \
+              --signals "$SIGNALS" \
+              --state output/forward17/portfolio.json
+          fi
+
+      - name: Upload state and report
+        uses: actions/upload-artifact@v4
+        with:
+          name: okx-forward-v17-${{ github.run_id }}
+          path: output/forward17/
+          if-no-files-found: error
+          retention-days: 90
