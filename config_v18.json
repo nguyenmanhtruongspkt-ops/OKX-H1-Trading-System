@@ -1,0 +1,7 @@
+{
+  "version": "1.8",
+  "mode": "PAPER_ONLY",
+  "fee_bps_per_side": "5",
+  "slippage_bps": "5",
+  "asof_ms": 1700001000000
+}
