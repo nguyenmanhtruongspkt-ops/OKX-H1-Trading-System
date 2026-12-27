@@ -1,0 +1,69 @@
+name: OKX V1.8 Market Integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      v17_run_id:
+        description: 'Successful V1.7 monitor run ID with portfolio.json'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  integrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pytest
+        run: |
+          python -m pip install pytest
+
+      - name: Run market integration tests
+        run: |
+          python -m pytest \
+            -q tests/test_market_integration_v18.py
+
+      - name: Download V1.7 baseline copy
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.v17_run_id }}
+          name: okx-forward-v17-${{ inputs.v17_run_id }}
+          github-token: ${{ github.token }}
+          path: imported
+
+      - name: Collect and replay
+        run: |
+          set -euo pipefail
+
+          test -s imported/portfolio.json
+
+          python market_integration_v18.py \
+            --state imported/portfolio.json \
+            --output output/v18_market
+
+          python execution_v18.py \
+            --state imported/portfolio.json \
+            --candles output/v18_market/candles.json \
+            --funding output/v18_market/funding.json \
+            --config output/v18_market/config_runtime.json \
+            --output output/v18_replay
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: okx-v18-market-${{ github.run_id }}
+          path: output/
+          if-no-files-found: warn
