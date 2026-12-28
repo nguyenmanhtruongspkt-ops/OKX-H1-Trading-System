@@ -1,16 +1,20 @@
 """
 OKX H1 Manual Scanner
-V1.8 Scanner Integration
+V1.8 + V1.8.1 Contract Metadata Integration
 
-S1/S2/S3 strategy logic remains unchanged.
+S1/S2/S3 unchanged.
+Telegram delivery unchanged.
+No trading orders.
 """
 
+import csv
 import json
 import os
 import time
-import csv
 
 from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import pandas as pd
 
@@ -27,6 +31,66 @@ from notifications import dispatch
 
 from scanner_preflight_v18 import evaluate
 
+from contract_metadata_v181 import (
+    create_snapshot,
+    save_snapshot,
+)
+
+
+def contract_spec(symbol):
+    url = (
+        "https://www.okx.com/api/v5/public/instruments?"
+        + urlencode({
+            "instType": "SWAP",
+            "instId": symbol,
+        })
+    )
+
+    request = Request(
+        url,
+        headers={
+            "User-Agent": "OKX-H1-Scanner-V181",
+            "Accept": "application/json",
+        },
+    )
+
+    with urlopen(request, timeout=20) as response:
+        payload = json.load(response)
+
+    if str(payload.get("code")) != "0":
+        raise ValueError(
+            "CONTRACT_API_ERROR"
+        )
+
+    matches = [
+        item
+        for item in payload.get("data", [])
+        if item.get("instId") == symbol
+    ]
+
+    if len(matches) != 1:
+        raise ValueError(
+            "CONTRACT_NOT_FOUND"
+        )
+
+    item = matches[0]
+
+    fields = (
+        "instId",
+        "ctType",
+        "settleCcy",
+        "state",
+        "tickSz",
+        "lotSz",
+        "minSz",
+        "ctVal",
+    )
+
+    return {
+        field: item[field]
+        for field in fields
+    }
+
 
 def main():
     config = json.loads(
@@ -42,62 +106,21 @@ def main():
     )
 
     output = Path("output")
-    output.mkdir(exist_ok=True)
+    output.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     signals = []
     classified = []
     errors = []
     report = []
 
+    contract_data = []
+
     now_ms = int(time.time() * 1000)
 
-    try:
-        live = instruments()
-    except Exception as exc:
-        live = set()
-        errors.append(
-            "Instrument discovery failed: "
-            + type(exc).__name__
-        )
-
-    # Read-only contract metadata.
-    # This lookup is deliberately separate
-    # from the original scanner strategy logic.
-    from urllib.request import Request, urlopen
-    from urllib.parse import urlencode
-
-    def contract_spec(symbol):
-        url = (
-            "https://www.okx.com/api/v5/public/instruments?"
-            + urlencode({
-                "instType": "SWAP",
-                "instId": symbol,
-            })
-        )
-
-        request = Request(
-            url,
-            headers={
-                "User-Agent": "OKX-H1-Scanner-V18"
-            },
-        )
-
-        with urlopen(request, timeout=20) as response:
-            payload = json.load(response)
-
-        if str(payload.get("code")) != "0":
-            raise ValueError("CONTRACT_API_ERROR")
-
-        matches = [
-            item
-            for item in payload.get("data", [])
-            if item.get("instId") == symbol
-        ]
-
-        if len(matches) != 1:
-            raise ValueError("CONTRACT_NOT_FOUND")
-
-        return matches[0]
+    live = instruments()
 
     for symbol in config["symbols"]:
         row = {
@@ -113,7 +136,17 @@ def main():
             continue
 
         try:
-            h1 = candles(symbol, "1H", 260)
+            # Contract metadata is mandatory.
+            # Do not silently substitute defaults.
+            specification = contract_spec(symbol)
+
+            contract_data.append(specification)
+
+            h1 = candles(
+                symbol,
+                "1H",
+                260,
+            )
 
             if len(h1) < 220:
                 raise ValueError(
@@ -164,7 +197,9 @@ def main():
             bars_since_day = int(
                 (
                     int(latest.ts)
-                    - int(current_day.timestamp() * 1000)
+                    - int(
+                        current_day.timestamp() * 1000
+                    )
                 ) / 300000
             )
 
@@ -181,26 +216,31 @@ def main():
 
             results = []
 
-            a, notes = s1(h1)
-            results.append(("S1", a, notes, None))
-
-            a, notes = s2(h1)
-            results.append(("S2", a, notes, None))
-
-            a, notes, profile = s3(h1, m5)
+            found, notes = s1(h1)
             results.append(
-                ("S3", a, notes, profile)
+                ("S1", found, notes, None)
             )
 
-            try:
-                specification = contract_spec(symbol)
-            except Exception:
-                specification = None
+            found, notes = s2(h1)
+            results.append(
+                ("S2", found, notes, None)
+            )
+
+            found, notes, profile = s3(
+                h1,
+                m5,
+            )
+
+            results.append(
+                ("S3", found, notes, profile)
+            )
 
             for name, found, notes, profile in results:
                 row["strategies"][name] = {
                     "status": (
-                        "SIGNAL" if found else "NO_SETUP"
+                        "SIGNAL"
+                        if found
+                        else "NO_SETUP"
                     ),
                     "signals": len(found),
                     "reasons": notes,
@@ -221,7 +261,10 @@ def main():
 
                     age = (
                         now_ms
-                        - (signal["candle_ts"] + 3600000)
+                        - (
+                            signal["candle_ts"]
+                            + 3600000
+                        )
                     ) / 60000
 
                     if not (
@@ -237,14 +280,14 @@ def main():
 
                     signals.append(signal)
 
-                    result = evaluate(
-                        signal,
-                        specification,
-                        policy,
-                        now_ms,
+                    classified.append(
+                        evaluate(
+                            signal,
+                            specification,
+                            policy,
+                            now_ms,
+                        )
                     )
-
-                    classified.append(result)
 
         except Exception as exc:
             row["status"] = "ERROR"
@@ -257,7 +300,7 @@ def main():
 
         report.append(row)
 
-    # Preserve original scanner output.
+    # Save existing scanner outputs.
     files = {
         "signals.json": signals,
         "classified_signals_v18.json": classified,
@@ -339,12 +382,34 @@ def main():
         "errors": errors,
     }
 
-    (output / "scanner_v18_summary.json").write_text(
-        json.dumps(summary, indent=2),
+    (
+        output / "scanner_v18_summary.json"
+    ).write_text(
+        json.dumps(
+            summary,
+            indent=2,
+        ),
         encoding="utf-8",
     )
 
-    print(json.dumps(summary, indent=2))
+    # New V1.8.1 metadata artifact.
+    # Full coverage is required.
+    snapshot = create_snapshot(
+        contract_data,
+        config["symbols"],
+    )
+
+    save_snapshot(
+        output / "contract_metadata_v181.json",
+        snapshot,
+    )
+
+    print(
+        json.dumps(
+            summary,
+            indent=2,
+        )
+    )
 
     if os.getenv(
         "SEND_TELEGRAM",
