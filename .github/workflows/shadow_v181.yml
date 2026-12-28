@@ -1,0 +1,147 @@
+name: OKX Shadow V1.8.1 Phase A
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Bootstrap or ingest scanner signals"
+        required: true
+        type: choice
+        options:
+          - BOOTSTRAP
+          - INGEST
+        default: BOOTSTRAP
+
+      scanner_run_id:
+        description: "V1.8 scanner workflow run ID for INGEST"
+        required: false
+        type: string
+
+      previous_shadow_run_id:
+        description: "Previous V1.8.1 shadow run ID for INGEST"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: okx-shadow-v181-state
+  cancel-in-progress: false
+
+jobs:
+  shadow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install pytest
+
+      - name: Check syntax
+        run: |
+          python -m py_compile \
+            shadow_state_v181.py \
+            shadow_phase_a_v181.py \
+            tests/test_shadow_phase_a_v181.py
+
+      - name: Run regression tests
+        run: |
+          python -m pytest -q
+
+      - name: Validate workflow inputs
+        env:
+          MODE: ${{ inputs.mode }}
+          SCANNER_RUN_ID: ${{ inputs.scanner_run_id }}
+          PREVIOUS_RUN_ID: ${{ inputs.previous_shadow_run_id }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          python - <<'PY'
+          import os
+
+          mode = os.environ["MODE"]
+          scanner = os.environ["SCANNER_RUN_ID"].strip()
+          previous = os.environ["PREVIOUS_RUN_ID"].strip()
+          current = os.environ["CURRENT_RUN_ID"]
+
+          if mode == "INGEST":
+              if not scanner.isdigit():
+                  raise SystemExit("INVALID_SCANNER_RUN_ID")
+
+              if not previous.isdigit():
+                  raise SystemExit("INVALID_PREVIOUS_RUN_ID")
+
+              if previous == current:
+                  raise SystemExit("SELF_REFERENTIAL_STATE")
+
+          elif mode == "BOOTSTRAP":
+              if scanner or previous:
+                  raise SystemExit(
+                      "BOOTSTRAP_MUST_NOT_USE_PREVIOUS_RUNS"
+                  )
+          else:
+              raise SystemExit("INVALID_MODE")
+          PY
+
+      - name: Download previous shadow state
+        if: ${{ inputs.mode == 'INGEST' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: shadow-v181-${{ inputs.previous_shadow_run_id }}
+          path: previous_shadow
+          run-id: ${{ inputs.previous_shadow_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download scanner diagnostics
+        if: ${{ inputs.mode == 'INGEST' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: diagnostic-${{ inputs.scanner_run_id }}
+          path: scanner_input
+          run-id: ${{ inputs.scanner_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify scanner input
+        if: ${{ inputs.mode == 'INGEST' }}
+        run: |
+          test -f \
+            scanner_input/classified_signals_v18.json
+
+          test -f \
+            previous_shadow/shadow_state_v181.json
+
+      - name: Bootstrap shadow state
+        if: ${{ inputs.mode == 'BOOTSTRAP' }}
+        run: |
+          python shadow_phase_a_v181.py \
+            --mode BOOTSTRAP \
+            --output output
+
+      - name: Ingest scanner signals
+        if: ${{ inputs.mode == 'INGEST' }}
+        run: |
+          python shadow_phase_a_v181.py \
+            --mode INGEST \
+            --previous previous_shadow \
+            --signals scanner_input/classified_signals_v18.json \
+            --output output
+
+      - name: Upload shadow state and diagnostics
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-v181-${{ github.run_id }}
+          path: output/
+          if-no-files-found: error
+          retention-days: 90
