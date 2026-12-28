@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       scanner_run_id:
-        description: "V1.8 scanner run ID"
+        description: "V1.8 scanner run ID with contract metadata"
         required: true
         type: string
 
@@ -43,8 +43,10 @@ jobs:
       - name: Check syntax
         run: |
           python -m py_compile \
+            contract_metadata_v181.py \
             shadow_execution_v181.py \
             shadow_phase_b_v181.py \
+            tests/test_contract_metadata_v181.py \
             tests/test_shadow_phase_b_v181.py
 
       - name: Run regression tests
@@ -87,58 +89,50 @@ jobs:
           run-id: ${{ inputs.shadow_run_id }}
           github-token: ${{ github.token }}
 
-      - name: Verify input files
+      - name: Verify required inputs
         run: |
           test -f scanner_input/classified_signals_v18.json
+          test -f scanner_input/contract_metadata_v181.json
           test -f shadow_input/shadow_state_v181.json
 
-      - name: Fetch public OKX contract specifications
+      - name: Validate contract metadata
         run: |
           python - <<'PY'
           import json
           from pathlib import Path
-          from urllib.request import urlopen
 
-          symbols = [
-              "BTC-USDT-SWAP",
-              "ETH-USDT-SWAP",
-              "SOL-USDT-SWAP",
-              "BNB-USDT-SWAP",
-              "OKB-USDT-SWAP",
-          ]
+          from contract_metadata_v181 import (
+              load_snapshot,
+          )
 
-          contracts = []
-
-          for symbol in symbols:
-              url = (
-                  "https://www.okx.com/api/v5/public/instruments"
-                  "?instType=SWAP&instId=" + symbol
+          policy = json.loads(
+              Path(
+                  "scanner_policy_v18.json"
+              ).read_text(
+                  encoding="utf-8"
               )
+          )
 
-              with urlopen(url, timeout=20) as response:
-                  payload = json.load(response)
-
-              if str(payload.get("code")) != "0":
-                  raise RuntimeError(
-                      "OKX_CONTRACT_API_FAILED"
-                  )
-
-              matches = [
-                  item
-                  for item in payload.get("data", [])
-                  if item.get("instId") == symbol
-              ]
-
-              if len(matches) != 1:
-                  raise RuntimeError(
-                      "CONTRACT_NOT_FOUND"
-                  )
-
-              contracts.append(matches[0])
+          snapshot = load_snapshot(
+              "scanner_input/contract_metadata_v181.json",
+              expected_symbols=policy["symbols"],
+          )
 
           Path("instruments_v181.json").write_text(
-              json.dumps(contracts, indent=2),
+              json.dumps(
+                  snapshot["contracts"],
+                  indent=2,
+              ),
               encoding="utf-8",
+          )
+
+          print(
+              "CONTRACT_METADATA_VALIDATED"
+          )
+
+          print(
+              "Contracts:",
+              len(snapshot["contracts"]),
           )
           PY
 
