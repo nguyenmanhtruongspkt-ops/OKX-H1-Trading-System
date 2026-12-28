@@ -1,91 +1,391 @@
-"""Telegram delivery, fail-closed GitHub Issues reservation, sanitized diagnostics."""
-import os,json,hashlib
+"""
+OKX H1 Telegram Notifications V1.8.
+
+Fail-closed delivery.
+GitHub Issues signal reservation.
+Sanitized diagnostics.
+No trading orders.
+"""
+
+import os
+import json
+import hashlib
+
 from pathlib import Path
+
 import requests
 
-API='https://api.github.com'
 
-def text(s):
-    names={'S1':'PRICE ACTION + VOLUME','S2':'SMART MONEY CONCEPTS','S3':'AUCTION MARKET THEORY'}
-    return (f"[{s['strategy']}] {names[s['strategy']]} | PAPER SIGNAL\n"
-            f"{s['symbol']} H1 | {s['direction']} | {s['setup']}\n"
-            f"Entry reference: {s['entry']}\nSL: {s['stop_loss']}\n"
-            f"TP: {s['take_profit']} | R:R {s['rr']}\n"
-            f"Candle open (UTC ms): {s['candle_ts']}\n"
-            f"ID: {s['id']}\nResearch alert only. No order placed.")
+API = "https://api.github.com"
+
+
+def text(signal):
+    names = {
+        "S1": "PRICE ACTION + VOLUME",
+        "S2": "SMART MONEY CONCEPTS",
+        "S3": "AUCTION MARKET THEORY",
+    }
+
+    strategy = signal["strategy"]
+
+    status = signal.get(
+        "preflight_status",
+        "RESEARCH_ONLY",
+    )
+
+    reason = signal.get(
+        "preflight_reason",
+        "NOT_VALIDATED",
+    )
+
+    lines = [
+        f"[{strategy}] {names[strategy]}",
+        "OKX H1 | RESEARCH ALERT",
+        "",
+        f"Symbol: {signal['symbol']}",
+        f"Direction: {signal['direction']}",
+        f"Setup: {signal['setup']}",
+        "",
+        f"Entry reference: {signal['entry']}",
+        f"Stop Loss: {signal['stop_loss']}",
+        f"Take Profit: {signal['take_profit']}",
+        f"R:R: {signal['rr']}",
+        "",
+        f"Preflight: {status}",
+        f"Reason: {reason}",
+    ]
+
+    if status == "PAPER_ELIGIBLE":
+        lines.extend([
+            "",
+            "Individual preflight passed.",
+            "Portfolio acceptance NOT confirmed.",
+            "No order placed.",
+            "Funding/liquidation not validated.",
+        ])
+
+    else:
+        lines.extend([
+            "",
+            "Research only.",
+            "Not eligible for paper execution.",
+        ])
+
+    lines.extend([
+        "",
+        f"Signal ID: {signal['id']}",
+        "No live order placed.",
+    ])
+
+    return "\n".join(lines)
+
 
 def safe_error(exc):
-    # Never log URL, response body, request headers or raw exception: token is in URL.
-    if isinstance(exc,requests.HTTPError):
-        response=exc.response
-        status=response.status_code if response is not None else 'unknown'
-        reason={400:'Bad request or invalid chat ID',401:'Invalid bot token',403:'Bot blocked or insufficient chat permissions',404:'Bot endpoint not found; check token',429:'Telegram rate limited'}.get(status,'Telegram HTTP error')
-        return {'category':'HTTP','http_status':status,'hint':reason}
-    if isinstance(exc,requests.Timeout):return {'category':'TIMEOUT','hint':'Delivery uncertain; do not retry automatically'}
-    if isinstance(exc,requests.RequestException):return {'category':'NETWORK','hint':'Network request failed; delivery uncertain'}
-    return {'category':type(exc).__name__,'hint':'Inspect configuration and permissions without exposing secrets'}
+    if isinstance(exc, requests.HTTPError):
+        response = exc.response
 
-def telegram(message,bot,chat):
-    response=requests.post(f'https://api.telegram.org/bot{bot}/sendMessage',json={'chat_id':chat,'text':message},timeout=20)
+        status = (
+            response.status_code
+            if response is not None
+            else "unknown"
+        )
+
+        return {
+            "category": "HTTP",
+            "http_status": status,
+            "hint": "Check Telegram/GitHub permissions",
+        }
+
+    if isinstance(exc, requests.Timeout):
+        return {
+            "category": "TIMEOUT",
+            "hint": "Delivery uncertain; do not retry automatically",
+        }
+
+    if isinstance(exc, requests.RequestException):
+        return {
+            "category": "NETWORK",
+            "hint": "Network request failed",
+        }
+
+    return {
+        "category": type(exc).__name__,
+        "hint": "Inspect configuration safely",
+    }
+
+
+def telegram(message, bot, chat):
+    response = requests.post(
+        f"https://api.telegram.org/bot{bot}/sendMessage",
+        json={
+            "chat_id": chat,
+            "text": message,
+        },
+        timeout=20,
+    )
+
     response.raise_for_status()
-    data=response.json()
-    if not data.get('ok'):raise ValueError('Telegram returned ok=false')
-    return data.get('result',{}).get('message_id')
 
-def connection_test(out='output'):
-    Path(out).mkdir(exist_ok=True)
-    bot=os.getenv('TELEGRAM_BOT_TOKEN');chat=os.getenv('TELEGRAM_CHAT_ID')
-    result={'mode':'TEST_TELEGRAM','status':'FAILED'}
+    data = response.json()
+
+    if not data.get("ok"):
+        raise ValueError("TELEGRAM_NOT_OK")
+
+    return data.get(
+        "result", {}
+    ).get("message_id")
+
+
+def connection_test(out="output"):
+    output = Path(out)
+    output.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    bot = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat = os.getenv("TELEGRAM_CHAT_ID")
+
+    result = {
+        "mode": "TEST_TELEGRAM",
+        "status": "FAILED",
+    }
+
     if not bot or not chat:
-        result['diagnostic']={'category':'CONFIG','hint':'Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID repository secrets'}
+        result["diagnostic"] = {
+            "category": "CONFIG",
+            "hint": "Missing Telegram repository secrets",
+        }
+
     else:
         try:
-            mid=telegram('OKX H1 SYSTEM TEST\nTelegram connection test only. No trading signal or order.',bot,chat)
-            result={'mode':'TEST_TELEGRAM','status':'SUCCESS','telegram_message_id':mid}
-        except Exception as e:result['diagnostic']=safe_error(e)
-    (Path(out)/'telegram_test_report.json').write_text(json.dumps(result,indent=2))
-    print(json.dumps(result,indent=2))
-    if result['status']!='SUCCESS':raise RuntimeError('Telegram test failed; inspect sanitized telegram_test_report.json')
+            message_id = telegram(
+                "OKX H1 SYSTEM TEST\n"
+                "Telegram connection test only.\n"
+                "No trading signal or order.",
+                bot,
+                chat,
+            )
 
-def github(method,path,token,**kwargs):
-    res=requests.request(method,API+path,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'},timeout=20,**kwargs)
-    res.raise_for_status()
-    return res.json() if res.content else {}
+            result = {
+                "mode": "TEST_TELEGRAM",
+                "status": "SUCCESS",
+                "telegram_message_id": message_id,
+            }
 
-def dispatch(signals,out):
-    keys=['TELEGRAM_BOT_TOKEN','TELEGRAM_CHAT_ID','GITHUB_TOKEN','GITHUB_REPOSITORY']
-    missing=[x for x in keys if not os.getenv(x)]
-    if missing:raise RuntimeError('Missing environment names: '+','.join(missing))
-    bot=os.environ['TELEGRAM_BOT_TOKEN'];chat=os.environ['TELEGRAM_CHAT_ID']
-    token=os.environ['GITHUB_TOKEN'];repo=os.environ['GITHUB_REPOSITORY']
-    results=[]
-    for s in signals:
-        title='OKX-H1-'+hashlib.sha256(s['id'].encode()).hexdigest()[:24]
+        except Exception as exc:
+            result["diagnostic"] = safe_error(exc)
+
+    (
+        output / "telegram_test_report.json"
+    ).write_text(
+        json.dumps(result, indent=2),
+        encoding="utf-8",
+    )
+
+    print(json.dumps(result, indent=2))
+
+    if result["status"] != "SUCCESS":
+        raise RuntimeError(
+            "TELEGRAM_TEST_FAILED"
+        )
+
+
+def github(method, path, token, **kwargs):
+    response = requests.request(
+        method,
+        API + path,
+        headers={
+            "Authorization": "Bearer " + token,
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        timeout=20,
+        **kwargs,
+    )
+
+    response.raise_for_status()
+
+    if response.content:
+        return response.json()
+
+    return {}
+
+
+def dispatch(signals, out):
+    required = [
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "GITHUB_TOKEN",
+        "GITHUB_REPOSITORY",
+    ]
+
+    missing = [
+        key
+        for key in required
+        if not os.getenv(key)
+    ]
+
+    if missing:
+        raise RuntimeError(
+            "Missing environment names: "
+            + ",".join(missing)
+        )
+
+    bot = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat = os.environ["TELEGRAM_CHAT_ID"]
+    token = os.environ["GITHUB_TOKEN"]
+    repo = os.environ["GITHUB_REPOSITORY"]
+
+    results = []
+
+    for signal in signals:
+        if signal.get("preflight_status") not in (
+            "PAPER_ELIGIBLE",
+            "RESEARCH_ONLY",
+        ):
+            results.append({
+                "id": signal.get("id"),
+                "status": "SKIPPED_PREFLIGHT",
+            })
+            continue
+
+        title = (
+            "OKX-H1-"
+            + hashlib.sha256(
+                signal["id"].encode()
+            ).hexdigest()[:24]
+        )
+
         try:
-            page=1;existing=False
+            page = 1
+            existing = False
+
             while True:
-                batch=github('GET',f'/repos/{repo}/issues',token,params={'state':'all','per_page':100,'page':page})
-                if any(x.get('title')==title for x in batch if 'pull_request' not in x):existing=True;break
-                if len(batch)<100:break
-                page+=1
-                if page>20:raise RuntimeError('Ledger too large; fail closed')
+                batch = github(
+                    "GET",
+                    f"/repos/{repo}/issues",
+                    token,
+                    params={
+                        "state": "all",
+                        "per_page": 100,
+                        "page": page,
+                    },
+                )
+
+                if any(
+                    item.get("title") == title
+                    for item in batch
+                    if "pull_request" not in item
+                ):
+                    existing = True
+                    break
+
+                if len(batch) < 100:
+                    break
+
+                page += 1
+
+                if page > 20:
+                    raise RuntimeError(
+                        "LEDGER_LIMIT_REACHED"
+                    )
+
             if existing:
-                results.append({'id':s['id'],'status':'SKIPPED_RESERVED','hint':'Inspect existing GitHub Issue; no resend'});continue
-            issue=github('POST',f'/repos/{repo}/issues',token,json={'title':title,'body':json.dumps({'signal_id':s['id'],'status':'RESERVED','signal':s},indent=2)})
-            num=issue['number']
-            try:mid=telegram(text(s),bot,chat)
-            except Exception as e:
-                results.append({'id':s['id'],'status':'UNKNOWN_DELIVERY','issue':num,'diagnostic':safe_error(e)})
+                results.append({
+                    "id": signal["id"],
+                    "status": "SKIPPED_RESERVED",
+                })
                 continue
+
+            issue = github(
+                "POST",
+                f"/repos/{repo}/issues",
+                token,
+                json={
+                    "title": title,
+                    "body": json.dumps({
+                        "signal_id": signal["id"],
+                        "status": "RESERVED",
+                        "signal": signal,
+                    }, indent=2),
+                },
+            )
+
+            issue_number = issue["number"]
+
             try:
-                github('PATCH',f'/repos/{repo}/issues/{num}',token,json={'state':'closed','body':json.dumps({'signal_id':s['id'],'status':'SENT','telegram_message_id':mid,'signal':s},indent=2)})
-                status='SENT'
-            except Exception:status='SENT_LEDGER_UPDATE_FAILED'
-            results.append({'id':s['id'],'status':status,'issue':num})
-        except Exception as e:
-            results.append({'id':s['id'],'status':'ERROR','diagnostic':safe_error(e)})
+                message_id = telegram(
+                    text(signal),
+                    bot,
+                    chat,
+                )
+
+            except Exception as exc:
+                results.append({
+                    "id": signal["id"],
+                    "status": "UNKNOWN_DELIVERY",
+                    "issue": issue_number,
+                    "diagnostic": safe_error(exc),
+                })
+                continue
+
+            try:
+                github(
+                    "PATCH",
+                    f"/repos/{repo}/issues/{issue_number}",
+                    token,
+                    json={
+                        "state": "closed",
+                        "body": json.dumps({
+                            "signal_id": signal["id"],
+                            "status": "SENT",
+                            "telegram_message_id": message_id,
+                        }, indent=2),
+                    },
+                )
+
+                status = "SENT"
+
+            except Exception:
+                status = "SENT_LEDGER_UPDATE_FAILED"
+
+            results.append({
+                "id": signal["id"],
+                "status": status,
+                "issue": issue_number,
+            })
+
+        except Exception as exc:
+            results.append({
+                "id": signal["id"],
+                "status": "ERROR",
+                "diagnostic": safe_error(exc),
+            })
             break
-    Path(out).mkdir(exist_ok=True)
-    (Path(out)/'delivery_report.json').write_text(json.dumps(results,indent=2))
-    if any(x['status'] in ('ERROR','UNKNOWN_DELIVERY','SENT_LEDGER_UPDATE_FAILED') for x in results):
-        raise RuntimeError('Delivery requires review; inspect delivery_report.json and GitHub Issues')
+
+    output = Path(out)
+
+    output.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    (
+        output / "delivery_report.json"
+    ).write_text(
+        json.dumps(results, indent=2),
+        encoding="utf-8",
+    )
+
+    if any(
+        item["status"] in (
+            "ERROR",
+            "UNKNOWN_DELIVERY",
+            "SENT_LEDGER_UPDATE_FAILED",
+        )
+        for item in results
+    ):
+        raise RuntimeError(
+            "DELIVERY_REQUIRES_REVIEW"
+        )
