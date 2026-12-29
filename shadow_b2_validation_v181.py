@@ -27,8 +27,13 @@ CONTRACTS = {
     "OKB-USDT-SWAP": ("0.01", "1", "1", "0.01"),
 }
 
-
 def policy():
     return {
         "risk_per_trade": "0.005",
-        "max_portfolio_risk": "0
+        "max_portfolio_risk": "0.02",
+        "max_margin_fraction": "0.8",
+        "max_positions": 3,
+        "leverage": "3",
+        "fee_bps_per_side": "5",
+        "slippage_bps": "5",
+    }
